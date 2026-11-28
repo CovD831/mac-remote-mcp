@@ -1,0 +1,455 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { loadPolicy } from "../config.js";
+import {
+  isPathInAllowedRoots,
+  isSensitivePath,
+  resolveSafePath,
+  runAuthorizedTool,
+  textResult,
+} from "../security.js";
+import { RiskTier } from "../types.js";
+
+const MAX_READ_BYTES = 64 * 1024;
+const MAX_READ_LINES = 400;
+
+function globToRegex(pattern: string): RegExp {
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".");
+  return new RegExp(escaped, "i");
+}
+
+export function registerFilesystemTools(server: McpServer): void {
+  server.registerTool(
+    "list_directory",
+    {
+      title: "List Directory",
+      description: "List files and folders inside a local macOS directory.",
+      inputSchema: {
+        path: z.string().default("~").describe("Directory path (supports ~)"),
+        includeHidden: z.boolean().optional().default(false).describe("Include dot-files"),
+        maxEntries: z.number().int().min(1).max(500).optional().default(100),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ path: inputPath, includeHidden, maxEntries }, extra) => {
+      const policy = loadPolicy();
+      const target = resolveSafePath(inputPath);
+      const blocked = policy.protectSensitivePaths && isSensitivePath(target);
+      const tier: RiskTier = blocked ? "blocked" : "read";
+
+      return runAuthorizedTool(
+        {
+          tool: "list_directory",
+          summary: `List directory ${target}`,
+          tier,
+          blockReason: blocked ? `Access to protected sensitive path is blocked: ${target}` : undefined,
+          context: { clientId: extra.authInfo?.clientId },
+        },
+        async () => {
+          if (!fs.existsSync(target)) {
+            return textResult(`Directory not found: ${target}`, true);
+          }
+          const stat = fs.statSync(target);
+          if (!stat.isDirectory()) {
+            return textResult(`Path is not a directory: ${target}`, true);
+          }
+          const entries = fs.readdirSync(target, { withFileTypes: true });
+          const filtered = entries.filter((e) => includeHidden || !e.name.startsWith("."));
+          filtered.sort((a, b) => {
+            if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+            return a.name.localeCompare(b.name);
+          });
+
+          const sliced = filtered.slice(0, maxEntries);
+          const lines = sliced.map((entry) => {
+            const full = path.join(target, entry.name);
+            let sizeStr = "";
+            try {
+              const s = fs.lstatSync(full);
+              if (s.isSymbolicLink()) return `[LINK] ${entry.name}`;
+              if (s.isDirectory()) return `[DIR]  ${entry.name}/`;
+              sizeStr = `${s.size} B`;
+            } catch {
+              sizeStr = "?";
+            }
+            return `[FILE] ${entry.name} (${sizeStr})`;
+          });
+
+          const header = `Directory: ${target} (showing ${sliced.length} of ${filtered.length} entries)`;
+          return textResult([header, ...lines].join("\n"));
+        }
+      );
+    }
+  );
+
+  server.registerTool(
+    "read_file",
+    {
+      title: "Read File",
+      description:
+        "Read UTF-8 text content from a local file with line numbers (capped at 400 lines / 64KB per call).",
+      inputSchema: {
+        path: z.string().describe("File path to read (supports ~)"),
+        startLine: z.number().int().min(1).optional().default(1),
+        endLine: z.number().int().min(1).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ path: inputPath, startLine, endLine }, extra) => {
+      const policy = loadPolicy();
+      const target = resolveSafePath(inputPath);
+      const blocked = policy.protectSensitivePaths && isSensitivePath(target);
+      const tier: RiskTier = blocked ? "blocked" : "read";
+
+      return runAuthorizedTool(
+        {
+          tool: "read_file",
+          summary: `Read file ${target}`,
+          tier,
+          blockReason: blocked ? `Access to protected sensitive path is blocked: ${target}` : undefined,
+          context: { clientId: extra.authInfo?.clientId },
+        },
+        async () => {
+          if (!fs.existsSync(target)) {
+            return textResult(`File not found: ${target}`, true);
+          }
+          const stat = fs.statSync(target);
+          if (!stat.isFile()) {
+            return textResult(`Path is not a regular file: ${target}`, true);
+          }
+
+          const fd = fs.openSync(target, "r");
+          try {
+            const sample = Buffer.alloc(Math.min(4096, stat.size));
+            fs.readSync(fd, sample, 0, sample.length, 0);
+            if (sample.includes(0)) {
+              return textResult(
+                `Binary file detected (${stat.size} bytes) at ${target}; cannot display as text.`,
+                true
+              );
+            }
+          } finally {
+            fs.closeSync(fd);
+          }
+
+          const raw = fs.readFileSync(target, "utf8");
+          const lines = raw.split(/\r?\n/);
+          const from = Math.max(1, startLine);
+          const to = Math.min(lines.length, endLine ?? from + MAX_READ_LINES - 1, from + MAX_READ_LINES - 1);
+          const out: string[] = [];
+          let byteCount = 0;
+          let truncated = false;
+
+          for (let i = from; i <= to; i++) {
+            const formatted = `${i}: ${lines[i - 1]}`;
+            const len = Buffer.byteLength(formatted, "utf8") + 1;
+            if (byteCount + len > MAX_READ_BYTES && out.length > 0) {
+              truncated = true;
+              break;
+            }
+            out.push(formatted);
+            byteCount += len;
+          }
+
+          const meta = `File: ${target} (lines ${from}-${from + out.length - 1} of ${lines.length}${
+            truncated || to < lines.length ? ", truncated" : ""
+          })`;
+          return textResult([meta, ...out].join("\n"));
+        }
+      );
+    }
+  );
+
+  server.registerTool(
+    "search_files",
+    {
+      title: "Search Files",
+      description: "Search files by filename glob/substring and optional text regex inside a directory.",
+      inputSchema: {
+        rootPath: z.string().default("~/Documents").describe("Root directory to search"),
+        pattern: z.string().default("*").describe("Filename glob or substring (e.g. *.ts or report)"),
+        contentRegex: z.string().optional().describe("Optional regex to search inside text files"),
+        maxResults: z.number().int().min(1).max(200).optional().default(50),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ rootPath, pattern, contentRegex, maxResults }, extra) => {
+      const policy = loadPolicy();
+      const target = resolveSafePath(rootPath);
+      const blocked = policy.protectSensitivePaths && isSensitivePath(target);
+      const tier: RiskTier = blocked ? "blocked" : "read";
+
+      return runAuthorizedTool(
+        {
+          tool: "search_files",
+          summary: `Search files in ${target} matching ${pattern}`,
+          tier,
+          blockReason: blocked ? `Access to protected sensitive path is blocked: ${target}` : undefined,
+          context: { clientId: extra.authInfo?.clientId },
+        },
+        async (activePolicy) => {
+          if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+            return textResult(`Directory not found: ${target}`, true);
+          }
+
+          const nameRe = pattern === "*" ? null : globToRegex(pattern);
+          const bodyRe = contentRegex ? new RegExp(contentRegex, "i") : null;
+          const results: string[] = [];
+          const skipDirs = new Set(["node_modules", ".git", ".next", "dist", "build", ".Trash"]);
+
+          const walk = (dir: string, depth: number) => {
+            if (depth > 8 || results.length >= maxResults) return;
+            if (activePolicy.protectSensitivePaths && isSensitivePath(dir)) return;
+
+            let entries: fs.Dirent[];
+            try {
+              entries = fs.readdirSync(dir, { withFileTypes: true });
+            } catch {
+              return;
+            }
+
+            for (const entry of entries) {
+              if (results.length >= maxResults) break;
+              if (entry.name.startsWith(".")) continue;
+              const full = path.join(dir, entry.name);
+              if (activePolicy.protectSensitivePaths && isSensitivePath(full)) continue;
+
+              if (entry.isDirectory()) {
+                if (!skipDirs.has(entry.name)) {
+                  walk(full, depth + 1);
+                }
+                continue;
+              }
+
+              if (!entry.isFile()) continue;
+              if (nameRe && !nameRe.test(entry.name)) continue;
+
+              if (bodyRe) {
+                try {
+                  const s = fs.statSync(full);
+                  if (s.size > 512 * 1024) continue;
+                  const text = fs.readFileSync(full, "utf8");
+                  const lines = text.split(/\r?\n/);
+                  const matchIdx = lines.findIndex((l) => bodyRe.test(l));
+                  if (matchIdx >= 0) {
+                    results.push(`${full}:${matchIdx + 1}: ${lines[matchIdx].trim().slice(0, 140)}`);
+                  }
+                } catch {
+                  // ignore unreadable
+                }
+              } else {
+                results.push(full);
+              }
+            }
+          };
+
+          walk(target, 0);
+          if (results.length === 0) {
+            return textResult(`No matches found under ${target}`);
+          }
+          return textResult(`Found ${results.length} match(es):\n` + results.join("\n"));
+        }
+      );
+    }
+  );
+
+  server.registerTool(
+    "write_file",
+    {
+      title: "Write File",
+      description: "Create, overwrite, or append to a local file.",
+      inputSchema: {
+        path: z.string().describe("Target file path (supports ~)"),
+        content: z.string().describe("UTF-8 content to write"),
+        append: z.boolean().optional().default(false).describe("Append instead of overwrite"),
+      },
+      annotations: { destructiveHint: true },
+    },
+    async ({ path: inputPath, content, append }, extra) => {
+      const policy = loadPolicy();
+      const target = resolveSafePath(inputPath);
+      const blocked = policy.protectSensitivePaths && isSensitivePath(target);
+      const tier: RiskTier = blocked
+        ? "blocked"
+        : isPathInAllowedRoots(target, policy.allowedRoots)
+          ? "safe_write"
+          : "elevated";
+
+      return runAuthorizedTool(
+        {
+          tool: "write_file",
+          summary: `${append ? "Append" : "Write"} ${Buffer.byteLength(content, "utf8")} bytes to ${target}`,
+          tier,
+          blockReason: blocked ? `Writing to protected sensitive path is blocked: ${target}` : undefined,
+          context: { clientId: extra.authInfo?.clientId },
+        },
+        async () => {
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          if (append) {
+            fs.appendFileSync(target, content, "utf8");
+          } else {
+            fs.writeFileSync(target, content, "utf8");
+          }
+          return textResult(
+            `${append ? "Appended" : "Wrote"} ${Buffer.byteLength(content, "utf8")} bytes to ${target}`
+          );
+        }
+      );
+    }
+  );
+
+  server.registerTool(
+    "edit_file",
+    {
+      title: "Edit File",
+      description: "Replace exact text inside an existing local file.",
+      inputSchema: {
+        path: z.string().describe("Target file path"),
+        target: z.string().min(1).describe("Exact string to find"),
+        replacement: z.string().describe("Replacement string"),
+        replaceAll: z.boolean().optional().default(false),
+      },
+      annotations: { destructiveHint: true },
+    },
+    async ({ path: inputPath, target: findText, replacement, replaceAll }, extra) => {
+      const policy = loadPolicy();
+      const target = resolveSafePath(inputPath);
+      const blocked = policy.protectSensitivePaths && isSensitivePath(target);
+      const tier: RiskTier = blocked
+        ? "blocked"
+        : isPathInAllowedRoots(target, policy.allowedRoots)
+          ? "safe_write"
+          : "elevated";
+
+      return runAuthorizedTool(
+        {
+          tool: "edit_file",
+          summary: `Edit file ${target}`,
+          tier,
+          blockReason: blocked ? `Editing protected sensitive path is blocked: ${target}` : undefined,
+          context: { clientId: extra.authInfo?.clientId },
+        },
+        async () => {
+          if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+            return textResult(`File not found: ${target}`, true);
+          }
+          const original = fs.readFileSync(target, "utf8");
+          const parts = original.split(findText);
+          const count = parts.length - 1;
+          if (count === 0) {
+            return textResult(`Target snippet not found in ${target}`, true);
+          }
+          if (count > 1 && !replaceAll) {
+            return textResult(
+              `Found ${count} occurrences of target in ${target}; provide a more specific snippet or set replaceAll=true.`,
+              true
+            );
+          }
+          const updated = replaceAll
+            ? parts.join(replacement)
+            : original.replace(findText, () => replacement);
+          fs.writeFileSync(target, updated, "utf8");
+          return textResult(`Updated ${target} (${replaceAll ? count : 1} replacement(s)).`);
+        }
+      );
+    }
+  );
+
+  server.registerTool(
+    "file_ops",
+    {
+      title: "File Operations",
+      description:
+        "Perform mkdir, copy, move, or delete (moves to ~/.Trash by default unless permanent=true).",
+      inputSchema: {
+        operation: z.enum(["mkdir", "copy", "move", "delete"]),
+        path: z.string().describe("Source or target path"),
+        destination: z.string().optional().describe("Destination path for copy/move"),
+        permanent: z.boolean().optional().default(false).describe("For delete: permanently remove instead of moving to Trash"),
+      },
+      annotations: { destructiveHint: true },
+    },
+    async ({ operation, path: inputPath, destination, permanent }, extra) => {
+      const policy = loadPolicy();
+      const src = resolveSafePath(inputPath);
+      const dst = destination ? resolveSafePath(destination) : undefined;
+
+      const sensitive =
+        policy.protectSensitivePaths &&
+        (isSensitivePath(src) || (dst ? isSensitivePath(dst) : false));
+
+      let tier: RiskTier;
+      if (sensitive) {
+        tier = "blocked";
+      } else if (operation === "move" || operation === "delete") {
+        tier = "elevated";
+      } else {
+        const srcAllowed = isPathInAllowedRoots(src, policy.allowedRoots);
+        const dstAllowed = dst ? isPathInAllowedRoots(dst, policy.allowedRoots) : true;
+        tier = srcAllowed && dstAllowed ? "safe_write" : "elevated";
+      }
+
+      const summary = dst ? `${operation} ${src} -> ${dst}` : `${operation} ${src}`;
+      return runAuthorizedTool(
+        {
+          tool: "file_ops",
+          summary,
+          tier,
+          blockReason: sensitive ? `Operation touches protected sensitive path` : undefined,
+          context: { clientId: extra.authInfo?.clientId },
+        },
+        async () => {
+          if (operation === "mkdir") {
+            fs.mkdirSync(src, { recursive: true });
+            return textResult(`Created directory: ${src}`);
+          }
+
+          if (!fs.existsSync(src)) {
+            return textResult(`Source path does not exist: ${src}`, true);
+          }
+
+          if (operation === "copy") {
+            if (!dst) return textResult("destination is required for copy", true);
+            fs.mkdirSync(path.dirname(dst), { recursive: true });
+            fs.cpSync(src, dst, { recursive: true });
+            return textResult(`Copied ${src} -> ${dst}`);
+          }
+
+          if (operation === "move") {
+            if (!dst) return textResult("destination is required for move", true);
+            fs.mkdirSync(path.dirname(dst), { recursive: true });
+            try {
+              fs.renameSync(src, dst);
+            } catch {
+              fs.cpSync(src, dst, { recursive: true });
+              fs.rmSync(src, { recursive: true, force: false });
+            }
+            return textResult(`Moved ${src} -> ${dst}`);
+          }
+
+          // delete
+          if (permanent) {
+            fs.rmSync(src, { recursive: true, force: false });
+            return textResult(`Permanently deleted: ${src}`);
+          }
+          const trashDir = path.join(os.homedir(), ".Trash");
+          fs.mkdirSync(trashDir, { recursive: true });
+          const trashTarget = path.join(trashDir, `${Date.now()}-${path.basename(src)}`);
+          try {
+            fs.renameSync(src, trashTarget);
+          } catch {
+            fs.cpSync(src, trashTarget, { recursive: true });
+            fs.rmSync(src, { recursive: true, force: false });
+          }
+          return textResult(`Moved to Trash: ${src} -> ${trashTarget}`);
+        }
+      );
+    }
+  );
+}

@@ -1,0 +1,34 @@
+{
+  "name": "mac-remote-mcp",
+  "version": "1.0.0",
+  "description": "Remote macOS control MCP server with Streamable HTTP, OAuth 2.1 DCR, and Antigravity-style approval modes for Gemini Web/Mobile",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:native": "mkdir -p bin && swiftc -O native/mac_gui_helper.swift -o bin/mac-gui-helper -framework Cocoa -framework ApplicationServices",
+    "build:app": "bash scripts/build-app.sh",
+    "build:ts": "tsc --noEmit && tsc",
+    "build": "npm run build:native && npm run build:ts",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "mode": "tsx src/cli-mode.ts",
+    "setup": "bash scripts/setup.sh",
+    "setup:ngrok": "bash scripts/setup-ngrok.sh",
+    "tunnel": "bash scripts/start-tunnel.sh",
+    "service:install": "bash scripts/install-launchagents.sh",
+    "service:restart": "bash scripts/install-launchagents.sh --auto-stop",
+    "service:uninstall": "bash scripts/uninstall-launchagents.sh",
+    "test": "NODE_ENV=test tsx --test tests/e2e.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^5.2.1",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3"
+  }
+}
