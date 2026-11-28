@@ -1,5 +1,7 @@
 export type ApprovalMode = "strict" | "auto" | "turbo";
 
+export type ToolGroup = "shell" | "gui" | "applescript" | "file_write";
+
 export type RiskTier = "read" | "screenshot" | "safe_write" | "elevated" | "blocked";
 
 export type AuditDecision =
@@ -32,6 +34,7 @@ export interface PolicyConfig {
   protectSensitivePaths: boolean;
   blockCatastrophicCommands: boolean;
   dialogTimeoutSeconds: number;
+  disabledToolGroups: ToolGroup[];
   updatedAt: string;
 }
 

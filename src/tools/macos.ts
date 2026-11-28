@@ -77,7 +77,7 @@ export function registerMacOSTools(server: McpServer): void {
     {
       title: "macOS System Info",
       description:
-        "Inspect macOS version, CPU/memory, disk space, display dimensions, frontmost app, and Accessibility/Screen Recording permission status.",
+        "Inspect local macOS version, CPU/memory, disk space, display dimensions, frontmost app, live connectivity, and Accessibility/Screen Recording permission status (查询本机 Mac 系统信息、在线状态与权限).",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async (extra) => {

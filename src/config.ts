@@ -3,7 +3,16 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { ApprovalMode, AuditEntry, PolicyConfig, ServerConfig, TunnelConfig } from "./types.js";
+import { ApprovalMode, AuditEntry, PolicyConfig, ServerConfig, ToolGroup, TunnelConfig } from "./types.js";
+
+const VALID_TOOL_GROUPS = new Set<ToolGroup>(["shell", "gui", "applescript", "file_write"]);
+
+function normalizeToolGroups(raw: unknown): ToolGroup[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(raw.map((v) => String(v).trim()).filter((v): v is ToolGroup => VALID_TOOL_GROUPS.has(v as ToolGroup)))
+  );
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -164,6 +173,7 @@ export function loadPolicy(): PolicyConfig {
         typeof raw.dialogTimeoutSeconds === "number" && raw.dialogTimeoutSeconds >= 10
           ? Math.min(300, Math.round(raw.dialogTimeoutSeconds))
           : 60,
+      disabledToolGroups: normalizeToolGroups(raw.disabledToolGroups),
       updatedAt: raw.updatedAt || new Date().toISOString(),
     };
   }
@@ -175,6 +185,7 @@ export function loadPolicy(): PolicyConfig {
     protectSensitivePaths: true,
     blockCatastrophicCommands: true,
     dialogTimeoutSeconds: 60,
+    disabledToolGroups: [],
     updatedAt: new Date().toISOString(),
   };
   writeJsonSecure(policyPath, initial);
@@ -208,6 +219,10 @@ export function updatePolicy(patch: Partial<Omit<PolicyConfig, "updatedAt">>): P
       typeof patch.dialogTimeoutSeconds === "number" && Number.isFinite(patch.dialogTimeoutSeconds)
         ? Math.max(10, Math.min(300, Math.round(patch.dialogTimeoutSeconds)))
         : current.dialogTimeoutSeconds,
+    disabledToolGroups:
+      patch.disabledToolGroups !== undefined
+        ? normalizeToolGroups(patch.disabledToolGroups)
+        : current.disabledToolGroups,
     updatedAt: new Date().toISOString(),
   };
   writeJsonSecure(getPolicyPath(), updated);

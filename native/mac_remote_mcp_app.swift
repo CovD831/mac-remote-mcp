@@ -12,6 +12,7 @@ struct PolicyState: Codable {
     var protectSensitivePaths: Bool
     var blockCatastrophicCommands: Bool
     var dialogTimeoutSeconds: Int
+    var disabledToolGroups: [String]?
 }
 
 struct OAuthStats: Codable {
@@ -113,7 +114,7 @@ struct LiquidGlassSurface: View {
         let rim = LinearGradient(
             colors: scheme == .dark
                 ? [Color.white.opacity(0.42), Color.white.opacity(0.08), Color.white.opacity(0.22)]
-                : [Color.white.opacity(0.96), Color.white.opacity(0.32), Color.white.opacity(0.72)],
+                : [Color.white.opacity(0.95), Color.black.opacity(0.09), Color.black.opacity(0.14)],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
@@ -150,7 +151,7 @@ struct FrostedCard<Content: View>: View {
         let rim = LinearGradient(
             colors: scheme == .dark
                 ? [Color.white.opacity(0.24), Color.white.opacity(0.06)]
-                : [Color.white.opacity(0.92), Color.black.opacity(0.08)],
+                : [Color.white.opacity(0.92), Color.black.opacity(0.12)],
             startPoint: .top,
             endPoint: .bottom
         )
@@ -164,7 +165,7 @@ struct FrostedCard<Content: View>: View {
                     shape.fill(
                         scheme == .dark
                             ? Color.white.opacity(selected ? 0.14 : (hovered ? 0.09 : 0.06))
-                            : Color.white.opacity(selected ? 0.86 : (hovered ? 0.68 : 0.54))
+                            : Color.white.opacity(selected ? 0.92 : (hovered ? 0.80 : 0.68))
                     )
                 }
             }
@@ -209,11 +210,11 @@ struct RecessedField: View {
         .padding(.vertical, 9)
         .background(
             RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
-                .fill(scheme == .dark ? Color.black.opacity(0.26) : Color.black.opacity(0.055))
+                .fill(scheme == .dark ? Color.black.opacity(0.26) : Color.black.opacity(0.065))
         )
         .overlay(
             RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                .strokeBorder(scheme == .dark ? Color.primary.opacity(0.10) : Color.black.opacity(0.14), lineWidth: 0.75)
         )
     }
 }
@@ -300,7 +301,7 @@ struct AppleGlassButtonStyle: ButtonStyle {
             .overlay(
                 Capsule(style: .continuous)
                     .strokeBorder(
-                        primary ? Color.clear : Color.white.opacity(scheme == .dark ? 0.22 : 0.78),
+                        primary ? Color.clear : (scheme == .dark ? Color.white.opacity(0.22) : Color.black.opacity(0.14)),
                         lineWidth: 0.75
                     )
             )
@@ -339,6 +340,66 @@ struct CopyPillButton: View {
     }
 }
 
+func detectScreenRecordingLive() -> Bool {
+    if CGPreflightScreenCaptureAccess() { return true }
+    // On macOS 15/26, CGPreflightScreenCaptureAccess() misreports false for ad-hoc signed apps even after granting.
+    // Probing whether kCGWindowName is readable for another user app's window accurately reflects the real grant without triggering any prompt.
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return false
+    }
+    let myPid = ProcessInfo.processInfo.processIdentifier
+    let systemOwners: Set<String> = ["Window Server", "Dock", "SystemUIServer", "Control Center", "Wallpaper", "Spotlight", "Notification Center"]
+    for item in list {
+        let pid = (item[kCGWindowOwnerPID as String] as? Int32) ?? 0
+        let owner = (item[kCGWindowOwnerName as String] as? String) ?? ""
+        let layer = (item[kCGWindowLayer as String] as? Int) ?? 0
+        if pid == myPid || layer != 0 || systemOwners.contains(owner) { continue }
+        if let name = item[kCGWindowName as String] as? String, !name.trimmingCharacters(in: .whitespaces).isEmpty {
+            return true
+        }
+    }
+    return false
+}
+
+enum TunnelStatus: Equatable {
+    case unconfigured
+    case checking
+    case online(Int)
+    case offline
+
+    var label: String {
+        switch self {
+        case .unconfigured: return "未配置通道"
+        case .checking: return "通道检测中"
+        case .online(let ms): return "通道在线 · \(ms)ms"
+        case .offline: return "通道已断开"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .unconfigured: return "通道未配置"
+        case .checking: return "检测中"
+        case .online(let ms): return "通道在线 · \(ms)ms"
+        case .offline: return "通道断开"
+        }
+    }
+
+    var dotColor: Color {
+        switch self {
+        case .unconfigured: return Color.secondary.opacity(0.45)
+        case .checking: return Color.orange.opacity(0.9)
+        case .online: return Color.green.opacity(0.9)
+        case .offline: return Color.red.opacity(0.9)
+        }
+    }
+
+    var isOffline: Bool {
+        if case .offline = self { return true }
+        return false
+    }
+}
+
 // MARK: - Store
 
 final class MCPStore: ObservableObject {
@@ -349,6 +410,7 @@ final class MCPStore: ObservableObject {
     @Published var protectSensitivePaths: Bool = true
     @Published var blockCatastrophicCommands: Bool = true
     @Published var dialogTimeoutSeconds: Int = 60
+    @Published var disabledToolGroups: [String] = []
 
     @Published var clientCount: Int = 0
     @Published var activeTokens: Int = 0
@@ -360,6 +422,9 @@ final class MCPStore: ObservableObject {
     @Published var tunnelProvider: String = "ngrok"
     @Published var tunnelDomain: String = ""
     @Published var mcpUrl: String = ""
+    @Published var healthUrl: String = ""
+    @Published var ngrokAgentRunning: Bool = false
+    @Published var tunnelStatus: TunnelStatus = .unconfigured
 
     @Published var hasNgrok: Bool = false
     @Published var hasNgrokToken: Bool = false
@@ -376,11 +441,27 @@ final class MCPStore: ObservableObject {
     @Published var tunnelTestResult: String? = nil
     @Published var toastMessage: String? = nil
 
-    var onStatusChange: ((Bool) -> Void)?
+    var onStatusChange: ((Bool, Bool) -> Void)?
 
     private let adminBase = "http://127.0.0.1:3848"
     private var timer: Timer?
     private var toastWork: DispatchWorkItem?
+    private var lastTunnelProbeAt: Date = .distantPast
+    private var lastAutoRecoverAt: Date = .distantPast
+    private var consecutiveTunnelFailures: Int = 0
+    private var probingTunnel = false
+
+    func sanitizeDomain(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = s.range(of: "^https?://", options: [.regularExpression, .caseInsensitive]) {
+            s.removeSubrange(range)
+        }
+        if let slash = s.firstIndex(of: "/") {
+            s = String(s[..<slash])
+        }
+        while s.hasSuffix(".") { s.removeLast() }
+        return s.replacingOccurrences(of: " ", with: "")
+    }
 
     var step1Done: Bool { !mcpUrl.isEmpty }
     var step2Done: Bool { activeTokens > 0 }
@@ -394,10 +475,68 @@ final class MCPStore: ObservableObject {
         return 4
     }
 
+    private var backendAccessibility = false
+    private var backendScreenRecording = false
+    private var checkingPerms = false
+
+    /// Spawns a fresh 10ms child instance of our own signed executable (`--check-perms`)
+    /// so macOS TCC queries TCC.db freshly — bypassing macOS's per-process cache for Screen Recording!
+    func refreshLocalPermissions() {
+        let inProcAcc = AXIsProcessTrusted()
+        let inProcScr = detectScreenRecordingLive()
+        DispatchQueue.main.async {
+            self.accessibilityGranted = inProcAcc || self.backendAccessibility
+            self.screenRecordingGranted = inProcScr || self.backendScreenRecording
+        }
+
+        guard !checkingPerms, let exePath = Bundle.main.executablePath else { return }
+        checkingPerms = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer {
+                DispatchQueue.main.async { self?.checkingPerms = false }
+            }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: exePath)
+            proc.arguments = ["--check-perms"]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            var freshAcc = inProcAcc
+            var freshScr = inProcScr
+            if (try? proc.run()) != nil {
+                proc.waitUntilExit()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let a = json["accessibility"] as? Bool { freshAcc = freshAcc || a }
+                    if let s = json["screenRecording"] as? Bool { freshScr = freshScr || s }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.accessibilityGranted = freshAcc || self.backendAccessibility
+                self.screenRecordingGranted = freshScr || self.backendScreenRecording
+            }
+        }
+    }
+
+    func resetStalePermissionsAndOpen(_ pane: String) {
+        let service = pane == "screenRecording" ? "ScreenCapture" : "Accessibility"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        proc.arguments = ["reset", service, "com.mac-remote-mcp.app"]
+        try? proc.run()
+        proc.waitUntilExit()
+        refreshLocalPermissions()
+        requestPermission(pane)
+        showToast("已清理旧签名记录，请在系统设置中重新添加并勾选")
+    }
+
     func startPolling() {
+        refreshLocalPermissions()
         refresh()
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.refreshLocalPermissions()
             self?.refresh()
         }
     }
@@ -439,6 +578,7 @@ final class MCPStore: ObservableObject {
                 self.protectSensitivePaths = decoded.policy.protectSensitivePaths
                 self.blockCatastrophicCommands = decoded.policy.blockCatastrophicCommands
                 self.dialogTimeoutSeconds = decoded.policy.dialogTimeoutSeconds
+                self.disabledToolGroups = decoded.policy.disabledToolGroups ?? []
 
                 self.clientCount = decoded.oauth.clientCount
                 self.activeTokens = decoded.oauth.activeAccessTokens
@@ -447,12 +587,16 @@ final class MCPStore: ObservableObject {
                 self.staticClientId = decoded.credentials.staticClientId
                 self.staticClientSecret = decoded.credentials.staticClientSecret
 
+                let prevMcpUrl = self.mcpUrl
                 if let t = decoded.tunnel {
                     self.tunnelProvider = t.provider
                     self.tunnelDomain = t.domain
                     self.mcpUrl = t.mcpUrl
+                    self.healthUrl = t.healthUrl
                 } else {
                     self.mcpUrl = ""
+                    self.healthUrl = ""
+                    self.tunnelStatus = .unconfigured
                 }
 
                 if let env = decoded.environment {
@@ -461,14 +605,24 @@ final class MCPStore: ObservableObject {
                     self.hasCloudflared = env.hasCloudflared
                     self.hasTailscale = env.hasTailscale
                     self.autostartEnabled = env.autostartEnabled
+                    self.ngrokAgentRunning = env.ngrokAgentRunning
                 }
 
-                self.accessibilityGranted = decoded.permissions?.accessibility ?? false
-                self.screenRecordingGranted = decoded.permissions?.screenRecording ?? false
+                if !self.mcpUrl.isEmpty {
+                    let urlChanged = prevMcpUrl != self.mcpUrl
+                    let stale = Date().timeIntervalSince(self.lastTunnelProbeAt) >= 12.0
+                    if urlChanged || stale || self.tunnelStatus == .unconfigured {
+                        self.probeTunnelStatus(force: urlChanged)
+                    }
+                }
+
+                self.backendAccessibility = decoded.permissions?.accessibility ?? false
+                self.backendScreenRecording = decoded.permissions?.screenRecording ?? false
+                self.refreshLocalPermissions()
                 self.audit = decoded.audit ?? []
 
                 if prevPaused != self.paused {
-                    self.onStatusChange?(self.paused)
+                    self.onStatusChange?(self.paused, self.tunnelStatus.isOffline)
                 }
             }
         }.resume()
@@ -509,30 +663,141 @@ final class MCPStore: ObservableObject {
         }
     }
 
-    func saveGuardrails(roots: [String], sensitive: Bool, catastrophic: Bool, timeout: Int) {
+    func saveGuardrails(roots: [String], sensitive: Bool, catastrophic: Bool, timeout: Int, disabledGroups: [String]) {
         postJSON("/api/policy", body: [
             "allowedRoots": roots,
             "protectSensitivePaths": sensitive,
             "blockCatastrophicCommands": catastrophic,
-            "dialogTimeoutSeconds": timeout
+            "dialogTimeoutSeconds": timeout,
+            "disabledToolGroups": disabledGroups
         ]) { ok, _ in
             self.showToast(ok ? "安全策略已保存" : "保存失败")
         }
     }
 
-    func saveTunnel(provider: String, domain: String, token: String, onDone: ((Bool) -> Void)? = nil) {
+    func probeTunnelStatus(force: Bool = false, allowAutoRecover: Bool = false) {
+        let targetRaw: String
+        if !healthUrl.isEmpty {
+            targetRaw = healthUrl
+        } else if !mcpUrl.isEmpty {
+            targetRaw = mcpUrl.replacingOccurrences(of: "/mcp", with: "/health")
+        } else {
+            DispatchQueue.main.async {
+                self.tunnelStatus = .unconfigured
+                self.onStatusChange?(self.paused, false)
+            }
+            return
+        }
+        guard let url = URL(string: targetRaw) else { return }
+        if probingTunnel && !force { return }
+        probingTunnel = true
+        lastTunnelProbeAt = Date()
+        if force || tunnelStatus == .unconfigured {
+            DispatchQueue.main.async { self.tunnelStatus = .checking }
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.5
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.setValue("1", forHTTPHeaderField: "ngrok-skip-browser-warning")
+        let start = Date()
+        URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
+            let ms = max(1, Int(Date().timeIntervalSince(start) * 1000))
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let ok = code >= 200 && code < 400
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.probingTunnel = false
+                if self.mcpUrl.isEmpty {
+                    self.tunnelStatus = .unconfigured
+                    self.consecutiveTunnelFailures = 0
+                } else if ok {
+                    self.tunnelStatus = .online(ms)
+                    self.tunnelTestResult = "已连通 · \(ms)ms"
+                    self.consecutiveTunnelFailures = 0
+                } else {
+                    self.tunnelStatus = .offline
+                    self.tunnelTestResult = code > 0 ? "隧道未就绪 (HTTP \(code))" : "公网暂不可达"
+                    self.consecutiveTunnelFailures += 1
+                    if allowAutoRecover && self.consecutiveTunnelFailures >= 2 &&
+                       Date().timeIntervalSince(self.lastAutoRecoverAt) > 60 &&
+                       !self.tunnelDomain.isEmpty && !self.busyTunnel {
+                        self.lastAutoRecoverAt = Date()
+                        self.consecutiveTunnelFailures = 0
+                        self.restartTunnel(silentWake: true)
+                    }
+                }
+                self.onStatusChange?(self.paused, self.tunnelStatus.isOffline)
+            }
+        }.resume()
+    }
+
+    func handleSystemWake() {
+        guard !mcpUrl.isEmpty else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            self?.probeTunnelStatus(force: true, allowAutoRecover: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+                guard let self else { return }
+                if self.tunnelStatus.isOffline {
+                    self.probeTunnelStatus(force: true, allowAutoRecover: true)
+                }
+            }
+        }
+    }
+
+    func restartTunnel(silentWake: Bool = false) {
+        guard !tunnelDomain.isEmpty else {
+            if !silentWake { showToast("请先在主窗口配置公网域名") }
+            return
+        }
+        tunnelStatus = .checking
+        saveTunnel(provider: tunnelProvider, domain: tunnelDomain, token: "", forceRestart: true) { ok in
+            if ok {
+                if silentWake { self.showToast("休眠唤醒后已自动重连公网通道") }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    self.probeTunnelStatus(force: true)
+                }
+            }
+        }
+    }
+
+    func saveTunnel(provider: String, domain: String, token: String, forceRestart: Bool = false, onDone: ((Bool) -> Void)? = nil) {
+        let cleanDomain = sanitizeDomain(domain)
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Prevent accidental tunnel drop when clicking Save while already online with identical config
+        if !forceRestart && cleanToken.isEmpty &&
+           provider == tunnelProvider && cleanDomain == tunnelDomain && !cleanDomain.isEmpty {
+            if case .online = tunnelStatus {
+                showToast("通道已在线且配置未变，无需重启")
+                onDone?(true)
+                return
+            }
+        }
+
         busyTunnel = true
+        tunnelStatus = .checking
         postJSON("/api/tunnel/config", body: [
             "provider": provider,
-            "domain": domain,
-            "token": token,
-            "autoStart": true
+            "domain": cleanDomain,
+            "token": cleanToken,
+            "autoStart": true,
+            "forceRestart": forceRestart
         ]) { ok, json in
             self.busyTunnel = false
             if ok {
+                let skipped = (json["skippedRestart"] as? Bool) ?? false
                 let started = (json["agentStarted"] as? Bool) ?? false
-                self.showToast(started ? "隧道已启动" : "配置已保存")
+                if skipped {
+                    self.showToast("通道已在线，无需重启")
+                } else {
+                    self.showToast(started ? "隧道已启动" : "配置已保存")
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    self.probeTunnelStatus(force: true)
+                }
             } else {
+                self.tunnelStatus = .offline
+                self.onStatusChange?(self.paused, true)
                 self.showToast((json["error"] as? String) ?? "配置失败")
             }
             onDone?(ok)
@@ -542,14 +807,20 @@ final class MCPStore: ObservableObject {
     func testTunnel() {
         testingTunnel = true
         tunnelTestResult = nil
+        tunnelStatus = .checking
         postJSON("/api/tunnel/test", body: [:]) { ok, json in
             self.testingTunnel = false
             let isOk = (json["ok"] as? Bool) ?? false
             let ms = (json["latencyMs"] as? Int) ?? 0
             if ok && isOk {
                 self.tunnelTestResult = "已连通 · \(ms)ms"
+                self.tunnelStatus = .online(ms)
+                self.onStatusChange?(self.paused, false)
             } else {
-                self.tunnelTestResult = "暂未连通"
+                let reason = (json["reason"] as? String) ?? (json["error"] as? String) ?? "暂未连通"
+                self.tunnelTestResult = reason
+                self.tunnelStatus = .offline
+                self.onStatusChange?(self.paused, true)
             }
         }
     }
@@ -574,17 +845,17 @@ final class MCPStore: ObservableObject {
     }
 
     func requestPermission(_ pane: String) {
+        // Open the exact System Settings privacy pane directly without triggering Apple's duplicate "Open System Settings / Deny" alert.
         if pane == "accessibility" {
-            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-            let trusted = AXIsProcessTrustedWithOptions(opts)
-            if !trusted, let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                 NSWorkspace.shared.open(u)
             }
+            showToast(accessibilityGranted ? "辅助功能已授权，已打开系统设置" : "已直达「辅助功能」，勾选后返回自动更新")
         } else if pane == "screenRecording" {
-            let granted = CGRequestScreenCaptureAccess()
-            if !granted, let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
                 NSWorkspace.shared.open(u)
             }
+            showToast(screenRecordingGranted ? "屏幕录制已授权，已打开系统设置" : "已直达「屏幕录制」，勾选后返回自动更新")
         }
     }
 
@@ -622,9 +893,9 @@ struct MenuBarLiquidCardView: View {
                         .tracking(-0.2)
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(store.paused ? Color.red.opacity(0.85) : Color.green.opacity(0.85))
+                            .fill(!store.connected ? Color.secondary.opacity(0.5) : (store.paused ? Color.red.opacity(0.85) : Color.green.opacity(0.85)))
                             .frame(width: 6, height: 6)
-                        Text(store.paused ? "已暂停" : "\(store.mode.uppercased()) · \(store.activeTokens) 个活跃连接")
+                        Text(!store.connected ? "本地服务未连接" : (store.paused ? "已暂停" : "\(store.mode.uppercased()) · \(store.activeTokens) 个活跃连接"))
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
@@ -639,6 +910,52 @@ struct MenuBarLiquidCardView: View {
                 .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
                 .help("打开主窗口")
             }
+
+            // 1.5 Live Public Tunnel Status Row
+            HStack(spacing: DS.sm) {
+                Circle()
+                    .fill(store.tunnelStatus.dotColor)
+                    .frame(width: 6, height: 6)
+                Text(store.tunnelStatus.label)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(store.tunnelStatus.isOffline ? Color.red.opacity(0.9) : Color.primary.opacity(0.88))
+                    .lineLimit(1)
+                Spacer()
+                if store.tunnelStatus.isOffline && !store.tunnelDomain.isEmpty {
+                    Button {
+                        store.restartTunnel()
+                    } label: {
+                        Text(store.busyTunnel ? "重连中..." : "重连")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.primary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.primary.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.busyTunnel)
+                } else {
+                    Button {
+                        store.probeTunnelStatus(force: true)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("重新检测公网通道")
+                }
+            }
+            .padding(.horizontal, DS.md)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
+                    .fill(store.tunnelStatus.isOffline ? Color.red.opacity(0.10) : Color.primary.opacity(0.05))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
+                    .strokeBorder(store.tunnelStatus.isOffline ? Color.red.opacity(0.28) : Color.primary.opacity(0.06), lineWidth: 0.75)
+            )
 
             // 2. One-Tap Mode Switcher (Liquid Glass Capsule)
             LiquidSegmentBar(
@@ -756,6 +1073,7 @@ struct MainAppWindowView: View {
     @State private var draftSensitive: Bool
     @State private var draftCatastrophic: Bool
     @State private var draftTimeout: Int
+    @State private var draftDisabledGroups: Set<String>
     @State private var syncedPolicyOnce = false
 
     init(
@@ -772,6 +1090,7 @@ struct MainAppWindowView: View {
         self._draftSensitive = State(initialValue: store.protectSensitivePaths)
         self._draftCatastrophic = State(initialValue: store.blockCatastrophicCommands)
         self._draftTimeout = State(initialValue: store.dialogTimeoutSeconds)
+        self._draftDisabledGroups = State(initialValue: Set(store.disabledToolGroups))
     }
 
     @State private var revealPass = false
@@ -791,7 +1110,7 @@ struct MainAppWindowView: View {
 
                     HStack(spacing: DS.sm) {
                         Circle()
-                            .fill(store.paused ? Color.red.opacity(0.85) : Color.green.opacity(0.85))
+                            .fill(!store.connected ? Color.secondary.opacity(0.5) : (store.paused ? Color.red.opacity(0.85) : Color.green.opacity(0.85)))
                             .frame(width: 7, height: 7)
                         Text("Mac Remote MCP")
                             .font(.system(size: 13.5, weight: .semibold))
@@ -808,6 +1127,35 @@ struct MainAppWindowView: View {
                     .frame(width: 248)
 
                     Spacer()
+
+                    Button {
+                        if store.tunnelStatus.isOffline && !store.tunnelDomain.isEmpty {
+                            store.restartTunnel()
+                        } else {
+                            store.probeTunnelStatus(force: true)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(store.tunnelStatus.dotColor)
+                                .frame(width: 6, height: 6)
+                            Text(store.tunnelStatus.shortLabel)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(store.tunnelStatus.isOffline ? Color.red.opacity(0.9) : Color.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(store.tunnelStatus.isOffline ? Color.red.opacity(0.12) : Color.primary.opacity(0.06))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(store.tunnelStatus.isOffline ? Color.red.opacity(0.32) : Color.primary.opacity(0.08), lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(store.tunnelStatus.isOffline ? "点击重新连接公网通道" : "点击重新检测公网通道")
 
                     Button {
                         store.togglePause()
@@ -860,13 +1208,6 @@ struct MainAppWindowView: View {
         .onChange(of: store.allowedRoots) {
             if !syncedPolicyOnce { syncPolicyFromStore() }
         }
-        .onChange(of: store.completedSteps) {
-            if !userSelectedStep {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-                    expandedStep = store.firstIncompleteStep
-                }
-            }
-        }
     }
 
     private func syncFromStore() {
@@ -885,6 +1226,7 @@ struct MainAppWindowView: View {
         draftSensitive = store.protectSensitivePaths
         draftCatastrophic = store.blockCatastrophicCommands
         draftTimeout = store.dialogTimeoutSeconds
+        draftDisabledGroups = Set(store.disabledToolGroups)
         syncedPolicyOnce = true
     }
 
@@ -914,7 +1256,7 @@ struct MainAppWindowView: View {
                 num: 1,
                 title: "配置公网域名隧道",
                 done: store.step1Done,
-                summary: store.step1Done ? "\(store.tunnelProvider) · \(store.mcpUrl)" : "ngrok / Cloudflare / Tailscale 三选一"
+                summary: store.step1Done ? "\(store.tunnelProvider) · \(store.tunnelStatus.shortLabel) · \(store.mcpUrl)" : "ngrok / Cloudflare / Tailscale 三选一"
             ) {
                 VStack(alignment: .leading, spacing: DS.lg) {
                     HStack(spacing: DS.sm) {
@@ -965,6 +1307,7 @@ struct MainAppWindowView: View {
                             .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
 
                             Button {
+                                domainInput = store.sanitizeDomain(domainInput)
                                 store.saveTunnel(provider: "ngrok", domain: domainInput, token: tokenInput) { ok in
                                     tokenInput = ""
                                     if ok { advanceStep(to: 2) }
@@ -1079,30 +1422,112 @@ struct MainAppWindowView: View {
                 VStack(spacing: DS.md) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("辅助功能（Accessibility）").font(.system(size: 13.5, weight: .medium))
-                            Text(store.accessibilityGranted ? "已授权" : "用于读取界面控件与执行键鼠操控")
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(store.accessibilityGranted ? Color.green.opacity(0.9) : Color.secondary.opacity(0.4))
+                                    .frame(width: 7, height: 7)
+                                Text("辅助功能（Accessibility）").font(.system(size: 13.5, weight: .medium))
+                            }
+                            Text(store.accessibilityGranted ? "已授权 · 点击可查看系统设置" : "用于读取界面控件与执行键鼠操控")
                                 .font(.system(size: 12)).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button(store.accessibilityGranted ? "已授权" : "去授权") {
-                            store.requestPermission("accessibility")
+                        if store.accessibilityGranted {
+                            Button {
+                                store.requestPermission("accessibility")
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                    Text("已授权")
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Color.green)
+                                .padding(.horizontal, DS.md)
+                                .padding(.vertical, 6)
+                                .background(Capsule(style: .continuous).fill(Color.green.opacity(0.14)))
+                                .overlay(Capsule(style: .continuous).strokeBorder(Color.green.opacity(0.38), lineWidth: 0.8))
+                                .contentShape(Capsule(style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Button {
+                                store.requestPermission("accessibility")
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "arrow.up.right").font(.system(size: 10.5, weight: .semibold))
+                                    Text("去授权")
+                                }
+                            }
+                            .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
                         }
-                        .buttonStyle(AppleGlassButtonStyle(primary: !store.accessibilityGranted, compact: true))
                     }
 
                     Divider().opacity(0.22)
 
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("屏幕录制（Screen Recording）").font(.system(size: 13.5, weight: .medium))
-                            Text(store.screenRecordingGranted ? "已授权" : "用于截取屏幕画面供 Gemini 识别")
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(store.screenRecordingGranted ? Color.green.opacity(0.9) : Color.secondary.opacity(0.4))
+                                    .frame(width: 7, height: 7)
+                                Text("屏幕录制（Screen Recording）").font(.system(size: 13.5, weight: .medium))
+                            }
+                            Text(store.screenRecordingGranted ? "已授权 · 点击可查看系统设置" : "用于截取屏幕画面供 Gemini 识别")
                                 .font(.system(size: 12)).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button(store.screenRecordingGranted ? "已授权" : "去授权") {
-                            store.requestPermission("screenRecording")
+                        if store.screenRecordingGranted {
+                            Button {
+                                store.requestPermission("screenRecording")
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                    Text("已授权")
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Color.green)
+                                .padding(.horizontal, DS.md)
+                                .padding(.vertical, 6)
+                                .background(Capsule(style: .continuous).fill(Color.green.opacity(0.14)))
+                                .overlay(Capsule(style: .continuous).strokeBorder(Color.green.opacity(0.38), lineWidth: 0.8))
+                                .contentShape(Capsule(style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Button {
+                                store.requestPermission("screenRecording")
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "arrow.up.right").font(.system(size: 10.5, weight: .semibold))
+                                    Text("去授权")
+                                }
+                            }
+                            .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
                         }
-                        .buttonStyle(AppleGlassButtonStyle(primary: !store.screenRecordingGranted, compact: true))
+                    }
+                    Divider().opacity(0.22)
+
+                    HStack(spacing: DS.md) {
+                        Text("若已在系统设置勾选但未变绿（重装/更新后常见），点右侧一键清理旧记录后重勾即可")
+                            .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("刷新状态") {
+                            store.refreshLocalPermissions()
+                            store.refresh()
+                            store.showToast("已重新检测权限状态")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+
+                        Button("重置旧记录") {
+                            store.resetStalePermissionsAndOpen(store.accessibilityGranted ? "screenRecording" : "accessibility")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -1269,6 +1694,16 @@ struct MainAppWindowView: View {
 
                     Divider().opacity(0.2).padding(.vertical, DS.xs)
 
+                    Text("高权限能力开关").font(.system(size: 13.5, weight: .semibold))
+                    VStack(spacing: DS.sm) {
+                        toolGroupToggle("shell", title: "终端命令执行", desc: "允许远程执行 zsh 命令（run_shell）")
+                        toolGroupToggle("gui", title: "屏幕截图与键鼠操控", desc: "允许截图、读取 UI 控件与模拟键鼠点击")
+                        toolGroupToggle("applescript", title: "AppleScript 与应用控制", desc: "允许打开应用、读写剪贴板与运行脚本")
+                        toolGroupToggle("file_write", title: "文件写入与修改", desc: "允许在白名单目录内创建、编辑与移动文件")
+                    }
+
+                    Divider().opacity(0.2).padding(.vertical, DS.xs)
+
                     Toggle("保护敏感凭证目录（~/.ssh、~/.aws、Keychains 等）", isOn: $draftSensitive)
                         .toggleStyle(.switch)
                     Toggle("拦截灾难性破坏命令（rm -rf /、diskutil erase 等）", isOn: $draftCatastrophic)
@@ -1283,13 +1718,36 @@ struct MainAppWindowView: View {
                                 roots: draftRoots,
                                 sensitive: draftSensitive,
                                 catastrophic: draftCatastrophic,
-                                timeout: draftTimeout
+                                timeout: draftTimeout,
+                                disabledGroups: Array(draftDisabledGroups).sorted()
                             )
                         }
                         .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
                     }
                 }
             }
+        }
+    }
+
+    private func toolGroupToggle(_ id: String, title: String, desc: String) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .medium))
+                Text(desc).font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Toggle("", isOn: Binding(
+                get: { !draftDisabledGroups.contains(id) },
+                set: { enabled in
+                    if enabled {
+                        draftDisabledGroups.remove(id)
+                    } else {
+                        draftDisabledGroups.insert(id)
+                    }
+                }
+            ))
+            .toggleStyle(.switch)
+            .labelsHidden()
         }
     }
 
@@ -1508,7 +1966,7 @@ struct FloatingHudView: View {
 
 // MARK: - AppDelegate
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let store = MCPStore()
     private var statusItem: NSStatusItem!
     private var menuPanel: BorderlessGlassPanel?
@@ -1519,20 +1977,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusBar()
-        store.onStatusChange = { [weak self] paused in
-            self?.updateStatusIcon(paused: paused)
+        store.onStatusChange = { [weak self] paused, tunnelOffline in
+            self?.updateStatusIcon(paused: paused, tunnelOffline: tunnelOffline)
         }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleSystemDidWake(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+        let silentLaunch = CommandLine.arguments.contains("--background")
         ensureBackendRunning { [weak self] in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.store.startPolling()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                    if !self.store.step1Done || !self.store.step2Done {
-                        self.openMainWindow()
-                    }
+                if !silentLaunch {
+                    self.openMainWindow()
                 }
             }
         }
+    }
+
+    @objc private func handleSystemDidWake(_ notification: Notification) {
+        store.handleSystemWake()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openMainWindow()
+        return true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        store.refreshLocalPermissions()
+        store.refresh()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1602,22 +2079,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        updateStatusIcon(paused: false)
+        updateStatusIcon(paused: false, tunnelOffline: false)
         if let btn = statusItem.button {
             btn.action = #selector(toggleMenuPanel(_:))
             btn.target = self
         }
     }
 
-    private func updateStatusIcon(paused: Bool) {
+    private func updateStatusIcon(paused: Bool, tunnelOffline: Bool) {
         guard let btn = statusItem?.button else { return }
-        let sym = paused ? "pause.circle" : "desktopcomputer"
-        if let img = NSImage(systemSymbolName: sym, accessibilityDescription: "Mac Remote MCP") {
+        let sym: String
+        let desc: String
+        if paused {
+            sym = "pause.circle"
+            desc = "Mac Remote MCP (已暂停)"
+        } else if tunnelOffline {
+            sym = "wifi.exclamationmark"
+            desc = "Mac Remote MCP (公网通道已断开)"
+        } else {
+            sym = "desktopcomputer"
+            desc = "Mac Remote MCP (运行中)"
+        }
+        if let img = NSImage(systemSymbolName: sym, accessibilityDescription: desc) {
             img.isTemplate = true
             btn.image = img
         } else {
             btn.title = "MCP"
         }
+        btn.toolTip = desc
     }
 
     @objc private func toggleMenuPanel(_ sender: AnyObject?) {
@@ -1626,6 +2115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         store.refresh()
+        store.probeTunnelStatus()
 
         let view = MenuBarLiquidCardView(
             store: store,
@@ -1636,7 +2126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onQuit: { NSApp.terminate(nil) }
         )
         let hosting = NSHostingView(rootView: view)
-        let size = NSSize(width: 316, height: 268)
+        let size = NSSize(width: 316, height: 306)
         let panel = BorderlessGlassPanel(contentView: hosting, size: size)
 
         if let btn = statusItem.button, let btnWin = btn.window {
@@ -1687,6 +2177,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openMainWindow() {
+        // Show in Dock & Cmd+Tab while the main window is open so it never "vanishes" behind System Settings
+        NSApp.setActivationPolicy(.regular)
         if let win = mainWindow {
             NSApp.activate(ignoringOtherApps: true)
             win.makeKeyAndOrderFront(nil)
@@ -1697,14 +2189,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let rootView = MainAppWindowView(
             store: store,
             onShowHud: { [weak self] in self?.showHud() },
-            onMinimizeToMenuBar: { [weak self] in self?.mainWindow?.orderOut(nil) }
+            onMinimizeToMenuBar: { [weak self] in
+                self?.mainWindow?.close()
+            }
         )
         let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = []
         hosting.view.wantsLayer = true
         hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
 
+        let visibleH = NSScreen.main?.visibleFrame.height ?? 900
+        let defaultHeight = min(760, max(680, visibleH - 60))
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 780, height: 600),
+            contentRect: NSRect(x: 0, y: 0, width: 780, height: defaultHeight),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -1715,20 +2212,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         win.isOpaque = false
         win.backgroundColor = .clear
         win.hasShadow = true
-        win.minSize = NSSize(width: 680, height: 480)
+        win.hidesOnDeactivate = false
+        win.minSize = NSSize(width: 680, height: 560)
         win.isReleasedWhenClosed = false
+        win.delegate = self
         win.contentViewController = hosting
+        win.setContentSize(NSSize(width: 780, height: defaultHeight))
         win.center()
 
         self.mainWindow = win
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        store.refreshLocalPermissions()
+        store.refresh()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if (notification.object as? NSWindow) === mainWindow {
+            // Return cleanly to lightweight menu-bar-only resident mode once the user closes the window
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                NSApp.setActivationPolicy(.accessory)
+            }
+        }
+    }
 }
 
 @MainActor
 func renderDemoScreenshots(to outDir: String) {
     try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+    NSApp.appearance = NSAppearance(named: .darkAqua)
 
     let demo = MCPStore()
     demo.connected = true
@@ -1746,6 +2261,7 @@ func renderDemoScreenshots(to outDir: String) {
     demo.tunnelProvider = "ngrok"
     demo.tunnelDomain = "your-mac.ngrok-free.app"
     demo.mcpUrl = "https://your-mac.ngrok-free.app/mcp"
+    demo.tunnelStatus = .online(38)
     demo.hasNgrok = true
     demo.hasNgrokToken = true
     demo.hasCloudflared = true
@@ -1759,47 +2275,6 @@ func renderDemoScreenshots(to outDir: String) {
         AuditItem(id: "3", ts: "2026-11-29T06:10:31Z", tool: "run_shell", summary: "npm test", tier: "elevated", mode: "auto", decision: "allowed_user", durationMs: 420, error: nil),
     ]
 
-    let wallpaper = ZStack {
-        LinearGradient(
-            colors: [
-                Color(red: 0.08, green: 0.11, blue: 0.18),
-                Color(red: 0.14, green: 0.17, blue: 0.26),
-                Color(red: 0.09, green: 0.12, blue: 0.17),
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
-        Circle()
-            .fill(Color(red: 0.25, green: 0.48, blue: 0.88).opacity(0.32))
-            .frame(width: 520, height: 520)
-            .blur(radius: 120)
-            .offset(x: -180, y: -120)
-        Circle()
-            .fill(Color(red: 0.56, green: 0.34, blue: 0.78).opacity(0.24))
-            .frame(width: 460, height: 460)
-            .blur(radius: 120)
-            .offset(x: 220, y: 140)
-    }
-
-    func save<V: View>(_ view: V, size: CGSize, filename: String) {
-        let framed = ZStack {
-            wallpaper
-            view
-                .preferredColorScheme(.dark)
-        }
-        .frame(width: size.width, height: size.height)
-
-        let renderer = ImageRenderer(content: framed)
-        renderer.scale = 2.0
-        if let cg = renderer.cgImage {
-            let rep = NSBitmapImageRep(cgImage: cg)
-            if let png = rep.representation(using: .png, properties: [:]) {
-                try? png.write(to: URL(fileURLWithPath: "\(outDir)/\(filename)"))
-            }
-        }
-    }
-
-    // 1. Setup Wizard (show Step 1 open on a fresh-looking demo store)
     let freshDemo = MCPStore()
     freshDemo.connected = true
     freshDemo.mode = "auto"
@@ -1808,39 +2283,206 @@ func renderDemoScreenshots(to outDir: String) {
     freshDemo.hasTailscale = true
     freshDemo.ownerPassphrase = "demo-passphrase-9a8b7c"
 
-    let wizardFrame = MainAppWindowView(store: freshDemo, initialTab: .setup, onShowHud: {}, onMinimizeToMenuBar: {})
-        .frame(width: 780, height: 600)
-        .background(Color(white: 0.12).opacity(0.72))
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
-        .shadow(color: .black.opacity(0.42), radius: 28, y: 14)
-    save(wizardFrame, size: CGSize(width: 880, height: 680), filename: "01-setup-wizard.png")
+    func captureRealWindow<V: View>(_ root: V, size: CGSize, filename: String, titled: Bool) {
+        let sizedRoot = root
+            .frame(width: size.width, height: size.height)
+            .environment(\.colorScheme, .dark)
+        let host = NSHostingController(rootView: sizedRoot)
+        host.view.wantsLayer = true
+        host.view.layer?.backgroundColor = NSColor.clear.cgColor
+        host.view.appearance = NSAppearance(named: .darkAqua)
+        host.view.setFrameSize(size)
 
-    // 2. Security Policy tab
-    let secFrame = MainAppWindowView(store: demo, initialTab: .security, onShowHud: {}, onMinimizeToMenuBar: {})
-        .frame(width: 780, height: 600)
-        .background(Color(white: 0.12).opacity(0.72))
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
-        .shadow(color: .black.opacity(0.42), radius: 28, y: 14)
-    save(secFrame, size: CGSize(width: 880, height: 680), filename: "02-security-policy.png")
+        let style: NSWindow.StyleMask = titled
+            ? [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            : [.borderless]
 
-    // 3. Top-right Menu Bar Liquid Card
-    let menuCard = MenuBarLiquidCardView(store: demo, onOpenApp: {}, onQuit: {})
-        .background(Color(white: 0.14).opacity(0.68), in: RoundedRectangle(cornerRadius: DS.rOuter, style: .continuous))
-    save(menuCard, size: CGSize(width: 440, height: 380), filename: "03-menubar-popover.png")
+        let pad: CGFloat = 44
+        let bgSize = CGSize(width: size.width + pad * 2, height: size.height + pad * 2)
+        let bgView = ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.07, green: 0.10, blue: 0.18),
+                    Color(red: 0.11, green: 0.14, blue: 0.24),
+                    Color(red: 0.08, green: 0.12, blue: 0.20),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            RadialGradient(
+                colors: [Color(red: 0.22, green: 0.36, blue: 0.62).opacity(0.45), Color.clear],
+                center: .topTrailing,
+                startRadius: 20,
+                endRadius: max(bgSize.width, bgSize.height) * 0.72
+            )
+            RadialGradient(
+                colors: [Color(red: 0.16, green: 0.28, blue: 0.48).opacity(0.35), Color.clear],
+                center: .bottomLeading,
+                startRadius: 10,
+                endRadius: max(bgSize.width, bgSize.height) * 0.65
+            )
+        }
+        .frame(width: bgSize.width, height: bgSize.height)
 
-    // 4. Floating Auto-Closing Gemini HUD
-    let hudCard = FloatingHudView(store: demo, urlPreCopied: true, onClose: {})
-        .background(Color(white: 0.14).opacity(0.68), in: RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
-    save(hudCard, size: CGSize(width: 440, height: 220), filename: "04-floating-hud.png")
+        let bgWin = NSWindow(
+            contentRect: NSRect(origin: .zero, size: bgSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        bgWin.isOpaque = true
+        bgWin.hasShadow = false
+        bgWin.level = .floating
+        bgWin.contentViewController = NSHostingController(rootView: bgView)
+        bgWin.setContentSize(bgSize)
+        bgWin.center()
+
+        let win = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: style,
+            backing: .buffered,
+            defer: false
+        )
+        win.appearance = NSAppearance(named: .darkAqua)
+        if titled {
+            win.titleVisibility = .hidden
+            win.titlebarAppearsTransparent = true
+        }
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.hasShadow = true
+        win.level = .floating
+        win.contentViewController = host
+        win.setContentSize(size)
+        win.setFrameOrigin(NSPoint(
+            x: bgWin.frame.minX + pad,
+            y: bgWin.frame.minY + pad
+        ))
+        bgWin.orderFrontRegardless()
+        win.makeKeyAndOrderFront(nil)
+        bgWin.order(.below, relativeTo: win.windowNumber)
+        NSApp.activate(ignoringOtherApps: true)
+
+        let end = Date().addingTimeInterval(0.75)
+        while Date() < end {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+
+        let outPath = "\(outDir)/\(filename)"
+        let primaryH = NSScreen.screens.first?.frame.height ?? 1200
+        let rx = Int(bgWin.frame.minX.rounded())
+        let ry = Int((primaryH - bgWin.frame.maxY).rounded())
+        let rw = Int(bgWin.frame.width.rounded())
+        let rh = Int(bgWin.frame.height.rounded())
+
+        let capProc = Process()
+        capProc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        capProc.arguments = ["-x", "-R", "\(rx),\(ry),\(rw),\(rh)", outPath]
+        capProc.standardOutput = FileHandle.nullDevice
+        capProc.standardError = FileHandle.nullDevice
+        var captured = false
+        if (try? capProc.run()) != nil {
+            capProc.waitUntilExit()
+            if capProc.terminationStatus == 0,
+               let attrs = try? FileManager.default.attributesOfItem(atPath: outPath),
+               let fileSize = attrs[.size] as? Int, fileSize > 4096 {
+                captured = true
+            }
+        }
+
+        if !captured, let contentView = win.contentView {
+            contentView.setFrameSize(size)
+            contentView.layoutSubtreeIfNeeded()
+            let bounds = NSRect(origin: .zero, size: size)
+            if let rep = contentView.bitmapImageRepForCachingDisplay(in: bounds) {
+                contentView.cacheDisplay(in: bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: outPath))
+                }
+            }
+        }
+
+        win.orderOut(nil)
+        bgWin.orderOut(nil)
+    }
+
+    captureRealWindow(
+        MainAppWindowView(store: freshDemo, initialTab: .setup, onShowHud: {}, onMinimizeToMenuBar: {}),
+        size: CGSize(width: 780, height: 760),
+        filename: "01-setup-wizard.png",
+        titled: true
+    )
+    captureRealWindow(
+        MainAppWindowView(store: demo, initialTab: .security, onShowHud: {}, onMinimizeToMenuBar: {}),
+        size: CGSize(width: 780, height: 760),
+        filename: "02-security-policy.png",
+        titled: true
+    )
+    captureRealWindow(
+        MenuBarLiquidCardView(store: demo, onOpenApp: {}, onQuit: {}),
+        size: CGSize(width: 288, height: 306),
+        filename: "03-menubar-popover.png",
+        titled: false
+    )
+    captureRealWindow(
+        FloatingHudView(store: demo, urlPreCopied: true, onClose: {}),
+        size: CGSize(width: 316, height: 124),
+        filename: "04-floating-hud.png",
+        titled: false
+    )
+}
+
+if CommandLine.arguments.contains("--server-only") {
+    let configuredRoot = (Bundle.main.object(forInfoDictionaryKey: "MacRemoteMCPProjectRoot") as? String)
+        ?? (NSHomeDirectory() + "/Documents/flow/mac-remote-mcp")
+    let entry = configuredRoot + "/dist/index.js"
+    let nodeBin = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
+        .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) ?? "/opt/homebrew/bin/node"
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: nodeBin)
+    proc.arguments = [entry]
+    proc.currentDirectoryURL = URL(fileURLWithPath: configuredRoot)
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    proc.environment = env
+
+    signal(SIGTERM, SIG_IGN)
+    signal(SIGINT, SIG_IGN)
+    let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+    termSrc.setEventHandler {
+        if proc.isRunning { proc.terminate() }
+    }
+    termSrc.resume()
+    let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+    intSrc.setEventHandler {
+        if proc.isRunning { proc.terminate() }
+    }
+    intSrc.resume()
+
+    do {
+        try proc.run()
+        proc.waitUntilExit()
+        exit(proc.terminationStatus)
+    } catch {
+        FileHandle.standardError.write(Data("Failed to launch MCP server: \(error)\n".utf8))
+        exit(1)
+    }
+}
+
+if CommandLine.arguments.contains("--check-perms") {
+    let acc = AXIsProcessTrusted()
+    let scr = detectScreenRecordingLive()
+    let out = "{\"accessibility\":\(acc ? "true" : "false"),\"screenRecording\":\(scr ? "true" : "false")}\n"
+    FileHandle.standardOutput.write(Data(out.utf8))
+    exit(0)
 }
 
 if let idx = CommandLine.arguments.firstIndex(of: "--demo-screenshots"),
    idx + 1 < CommandLine.arguments.count {
     let outDir = CommandLine.arguments[idx + 1]
     let app = NSApplication.shared
-    app.setActivationPolicy(.prohibited)
+    app.setActivationPolicy(.regular)
     MainActor.assumeIsolated {
         renderDemoScreenshots(to: outDir)
     }

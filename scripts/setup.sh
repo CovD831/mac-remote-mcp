@@ -142,11 +142,11 @@ fi
 npm run build:ts
 ok "TypeScript 编译完成"
 
-if [[ "$FORCE_BUILD" == "true" || ! -d "${PROJECT_DIR}/Mac Remote MCP.app" || "${PROJECT_DIR}/native/mac_remote_mcp_app.swift" -nt "${PROJECT_DIR}/Mac Remote MCP.app/Contents/MacOS/MacRemoteMCP" ]]; then
+if [[ "$FORCE_BUILD" == "true" || ! -d "/Applications/Mac Remote MCP.app" || "${PROJECT_DIR}/native/mac_remote_mcp_app.swift" -nt "/Applications/Mac Remote MCP.app/Contents/MacOS/MacRemoteMCP" ]]; then
   npm run build:app
-  ok "原生应用 Mac Remote MCP.app 构建完成"
+  ok "原生应用 /Applications/Mac Remote MCP.app 构建完成"
 else
-  ok "原生应用 Mac Remote MCP.app 已是最新"
+  ok "原生应用 /Applications/Mac Remote MCP.app 已是最新"
 fi
 
 # 3. Configure ngrok tunnel (skip if already configured and no override passed)
@@ -292,7 +292,7 @@ echo "  Gemini 接入页:   https://gemini.google.com/devmode"
 printf "${C_BOLD}═══════════════════════════════════════════════════════════${C_RESET}\n"
 
 if [[ "$OPEN_DASHBOARD" == "true" && "$READY" == "true" ]] && command -v open >/dev/null 2>&1; then
-  if [[ -d "${PROJECT_DIR}/Mac Remote MCP.app" ]]; then
-    open "${PROJECT_DIR}/Mac Remote MCP.app" >/dev/null 2>&1 || true
+  if [[ -d "/Applications/Mac Remote MCP.app" ]]; then
+    open "/Applications/Mac Remote MCP.app" >/dev/null 2>&1 || true
   fi
 fi

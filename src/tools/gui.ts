@@ -17,7 +17,7 @@ export function registerGuiTools(server: McpServer): void {
     {
       title: "Take Screenshot",
       description:
-        "Capture the macOS display (or a region) as a compressed JPEG image plus logical screen dimensions for coordinate-accurate GUI actions.",
+        "Capture the local macOS display or a region as a compressed JPEG image plus logical screen dimensions (截取本机 Mac 屏幕画面).",
       inputSchema: {
         region: z
           .object({

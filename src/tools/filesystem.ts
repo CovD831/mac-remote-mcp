@@ -29,7 +29,7 @@ export function registerFilesystemTools(server: McpServer): void {
     "list_directory",
     {
       title: "List Directory",
-      description: "List files and folders inside a local macOS directory.",
+      description: "List files and folders inside a local macOS directory (查看本机 Mac 目录与文件列表).",
       inputSchema: {
         path: z.string().default("~").describe("Directory path (supports ~)"),
         includeHidden: z.boolean().optional().default(false).describe("Include dot-files"),
@@ -93,7 +93,7 @@ export function registerFilesystemTools(server: McpServer): void {
     {
       title: "Read File",
       description:
-        "Read UTF-8 text content from a local file with line numbers (capped at 400 lines / 64KB per call).",
+        "Read UTF-8 text content from a local macOS file with line numbers (读取本机 Mac 代码与文本文件，capped at 400 lines / 64KB per call).",
       inputSchema: {
         path: z.string().describe("File path to read (supports ~)"),
         startLine: z.number().int().min(1).optional().default(1),

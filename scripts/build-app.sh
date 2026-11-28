@@ -3,7 +3,9 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Mac Remote MCP"
-APP_BUNDLE="${PROJECT_DIR}/${APP_NAME}.app"
+APP_BUNDLE="/Applications/${APP_NAME}.app"
+# Remove any legacy project-local bundle so macOS LaunchServices never confuses two copies
+rm -rf "${PROJECT_DIR}/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
@@ -162,8 +164,22 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc codesign so macOS TCC permissions bind cleanly to the app bundle identity
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+# Prefer a stable local signing identity (so macOS preserves TCC permissions across rebuilds);
+# fall back to ad-hoc signing + stale TCC cleanup when no local certificate exists.
+SIGN_IDENTITY="${MAC_REMOTE_MCP_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Mac Remote MCP Local Dev|Apple Development|Developer ID Application/{print $2; exit}' || true)"
+fi
+
+if [ -n "$SIGN_IDENTITY" ]; then
+  echo "▸ 使用稳定签名证书: ${SIGN_IDENTITY}（更新不丢系统权限）"
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE" >/dev/null 2>&1 || true
+else
+  codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+  # Clear stale TCC entries from previous ad-hoc builds so System Settings never holds an outdated CDHash
+  tccutil reset Accessibility com.mac-remote-mcp.app >/dev/null 2>&1 || true
+  tccutil reset ScreenCapture com.mac-remote-mcp.app >/dev/null 2>&1 || true
+fi
 
 echo "✓ 已生成原生应用: ${APP_BUNDLE}"
 echo "  可直接双击打开，或拖入 /Applications 使用。"

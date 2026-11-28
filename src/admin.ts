@@ -15,7 +15,7 @@ import {
 } from "./config.js";
 import { OAuthStore } from "./oauth.js";
 import { runHelper } from "./tools/macos.js";
-import { ApprovalMode, ServerConfig } from "./types.js";
+import { ApprovalMode, ServerConfig, ToolGroup } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -211,6 +211,9 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
     if (typeof body.dialogTimeoutSeconds === "number") {
       patch.dialogTimeoutSeconds = body.dialogTimeoutSeconds;
     }
+    if (Array.isArray(body.disabledToolGroups)) {
+      patch.disabledToolGroups = body.disabledToolGroups.map((v) => String(v).trim()) as ToolGroup[];
+    }
 
     const updated = updatePolicy(patch);
     res.json({ ok: true, policy: updated });
@@ -260,9 +263,18 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
     const body = (req.body || {}) as Record<string, unknown>;
     const provider =
       body.provider === "cloudflared" || body.provider === "tailscale" ? body.provider : "ngrok";
-    let domain = typeof body.domain === "string" ? body.domain.trim() : "";
+    let domain = typeof body.domain === "string"
+      ? body.domain
+          .trim()
+          .replace(/^https?:\/\//i, "")
+          .replace(/\/.*$/, "")
+          .replace(/\.$/, "")
+          .replace(/\s+/g, "")
+      : "";
     const token = typeof body.token === "string" ? body.token.trim() : "";
     const autoStart = body.autoStart !== false;
+    const forceRestart = body.forceRestart === true;
+    const prevTunnel = loadTunnelConfig();
 
     try {
       if (provider === "ngrok") {
@@ -277,17 +289,40 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
         }
         const saved = saveTunnelConfig(domain, "ngrok");
         let agentStarted = false;
+        let skippedRestart = false;
         if (autoStart) {
-          try {
-            await restartNgrokLaunchAgent(saved.domain, config.mcpPort);
-            agentStarted = true;
-          } catch {
-            agentStarted = false;
+          const sameConfig =
+            !forceRestart &&
+            !token &&
+            prevTunnel?.provider === "ngrok" &&
+            prevTunnel.domain === saved.domain;
+          if (sameConfig) {
+            try {
+              const probe = await fetch(`https://${saved.domain}/health`, {
+                headers: { "ngrok-skip-browser-warning": "1" },
+                signal: AbortSignal.timeout(3000),
+              });
+              if (probe.ok) {
+                agentStarted = true;
+                skippedRestart = true;
+              }
+            } catch {
+              // Tunnel not reachable, proceed to restart
+            }
+          }
+          if (!skippedRestart) {
+            try {
+              await restartNgrokLaunchAgent(saved.domain, config.mcpPort);
+              agentStarted = true;
+            } catch {
+              agentStarted = false;
+            }
           }
         }
         res.json({
           ok: true,
           agentStarted,
+          skippedRestart,
           tunnel: {
             ...saved,
             mcpUrl: `https://${saved.domain}/mcp`,
@@ -356,22 +391,50 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
   app.post("/api/tunnel/test", async (_req: Request, res: Response) => {
     const tunnel = loadTunnelConfig();
     if (!tunnel?.domain) {
-      res.status(400).json({ ok: false, error: "尚未配置公网域名" });
+      res.status(400).json({ ok: false, reason: "尚未配置公网域名", error: "尚未配置公网域名" });
       return;
     }
     const start = Date.now();
+    // 1. Check local MCP server first for accurate diagnostics
+    try {
+      const localResp = await fetch(`http://127.0.0.1:${config.mcpPort}/health`, {
+        signal: AbortSignal.timeout(2000),
+      });
+      if (!localResp.ok) {
+        res.json({ ok: false, latencyMs: Date.now() - start, reason: "本地 MCP 服务异常" });
+        return;
+      }
+    } catch {
+      res.json({ ok: false, latencyMs: Date.now() - start, reason: "本地 MCP 服务未启动" });
+      return;
+    }
+
+    // 2. Probe public tunnel URL
     try {
       const resp = await fetch(`https://${tunnel.domain}/health`, {
         headers: { "ngrok-skip-browser-warning": "1" },
         signal: AbortSignal.timeout(7000),
       });
       const latencyMs = Date.now() - start;
-      res.json({ ok: resp.ok, status: resp.status, latencyMs, url: `https://${tunnel.domain}/health` });
+      if (resp.ok) {
+        res.json({ ok: true, status: resp.status, latencyMs, url: `https://${tunnel.domain}/health` });
+      } else {
+        const reason =
+          resp.status === 404 || resp.status === 502 || resp.status === 503
+            ? `公网隧道未就绪（HTTP ${resp.status}）`
+            : `公网返回 HTTP ${resp.status}`;
+        res.json({ ok: false, status: resp.status, latencyMs, reason, url: `https://${tunnel.domain}/health` });
+      }
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const reason = /timeout|abort/i.test(msg)
+        ? "公网连接超时，请检查网络或重启通道"
+        : "公网域名无法解析或不可达";
       res.json({
         ok: false,
         latencyMs: Date.now() - start,
-        error: err instanceof Error ? err.message : String(err),
+        reason,
+        error: msg,
       });
     }
   });
@@ -382,6 +445,10 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
     try {
       if (enabled) {
         const nodeBin = process.execPath;
+        const appWrapper = "/Applications/Mac Remote MCP.app/Contents/MacOS/MacRemoteMCP";
+        const progArgsXml = fs.existsSync(appWrapper)
+          ? `    <string>${appWrapper}</string>\n    <string>--server-only</string>`
+          : `    <string>${nodeBin}</string>\n    <string>${path.join(PROJECT_ROOT, "dist", "index.js")}</string>`;
         const dataDir = getDataDir();
         fs.mkdirSync(LAUNCH_AGENTS_DIR, { recursive: true });
         fs.mkdirSync(dataDir, { recursive: true });
@@ -393,8 +460,7 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
   <string>com.mac-remote-mcp.server</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${nodeBin}</string>
-    <string>${path.join(PROJECT_ROOT, "dist", "index.js")}</string>
+${progArgsXml}
   </array>
   <key>WorkingDirectory</key>
   <string>${PROJECT_ROOT}</string>

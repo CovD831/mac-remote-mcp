@@ -5,7 +5,29 @@ import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { appendAudit, getDataDir, loadPolicy, PROJECT_DATA_DIR } from "./config.js";
-import { AuditDecision, PolicyConfig, RiskTier, ToolContext } from "./types.js";
+import { AuditDecision, PolicyConfig, RiskTier, ToolContext, ToolGroup } from "./types.js";
+
+const TOOL_GROUP_MAP: Record<string, ToolGroup> = {
+  run_shell: "shell",
+  take_screenshot: "gui",
+  get_ui_elements: "gui",
+  gui_action: "gui",
+  list_windows: "gui",
+  run_applescript: "applescript",
+  open_application: "applescript",
+  clipboard: "applescript",
+  send_notification: "applescript",
+  write_file: "file_write",
+  edit_file: "file_write",
+  file_ops: "file_write",
+};
+
+const TOOL_GROUP_LABELS: Record<ToolGroup, string> = {
+  shell: "终端命令执行",
+  gui: "屏幕截图与键鼠操控",
+  applescript: "AppleScript 与应用控制",
+  file_write: "文件写入与修改",
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -413,6 +435,16 @@ export async function authorizeToolCall(opts: {
       allowed: false,
       decision: "denied_paused",
       reason: "Server is PAUSED locally by the Mac owner. Resume in http://127.0.0.1:3848 or run `npm run mode -- resume`.",
+      policy,
+    };
+  }
+
+  const toolGroup = TOOL_GROUP_MAP[opts.tool];
+  if (toolGroup && policy.disabledToolGroups?.includes(toolGroup)) {
+    return {
+      allowed: false,
+      decision: "denied_blocked",
+      reason: `工具分组「${TOOL_GROUP_LABELS[toolGroup]}」已在本地安全策略中禁用。`,
       policy,
     };
   }

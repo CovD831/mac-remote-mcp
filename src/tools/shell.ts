@@ -26,7 +26,7 @@ export function registerShellTools(server: McpServer): void {
     {
       title: "Run Shell Command",
       description:
-        "Execute a zsh command on the local Mac. Read-only safe commands in allowed directories auto-run in Auto mode; general commands require approval in Strict/Auto modes and auto-run in Turbo mode.",
+        "Execute a zsh terminal command on the user's local Mac (本机 Mac 终端命令执行、编译与测试). Read-only safe commands in allowed directories auto-run in Auto mode; general commands require approval in Strict/Auto modes and auto-run in Turbo mode.",
       inputSchema: {
         command: z.string().min(1).describe("Shell command to execute via /bin/zsh"),
         cwd: z.string().optional().describe("Working directory (defaults to first allowedRoot)"),

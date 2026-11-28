@@ -66,6 +66,15 @@ stop_port_if_ours() {
 stop_port_if_ours "$MCP_PORT"
 stop_port_if_ours "$ADMIN_PORT"
 
+APP_WRAPPER="/Applications/Mac Remote MCP.app/Contents/MacOS/MacRemoteMCP"
+if [[ -x "$APP_WRAPPER" ]]; then
+  PROG_ARGS="    <string>${APP_WRAPPER}</string>
+    <string>--server-only</string>"
+else
+  PROG_ARGS="    <string>${NODE_BIN}</string>
+    <string>${PROJECT_DIR}/dist/index.js</string>"
+fi
+
 cat > "$SERVER_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -75,8 +84,7 @@ cat > "$SERVER_PLIST" <<EOF
   <string>${SERVER_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${NODE_BIN}</string>
-    <string>${PROJECT_DIR}/dist/index.js</string>
+${PROG_ARGS}
   </array>
   <key>WorkingDirectory</key>
   <string>${PROJECT_DIR}</string>
