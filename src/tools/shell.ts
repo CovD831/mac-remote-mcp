@@ -32,7 +32,7 @@ export function registerShellTools(server: McpServer): void {
         cwd: z.string().optional().describe("Working directory (defaults to first allowedRoot)"),
         timeoutSeconds: z.number().int().min(1).max(120).optional().default(30),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
     async ({ command, cwd, timeoutSeconds }, extra) => {
       const policy = loadPolicy();

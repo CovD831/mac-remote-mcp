@@ -269,7 +269,7 @@ export function registerFilesystemTools(server: McpServer): void {
         content: z.string().describe("UTF-8 content to write"),
         append: z.boolean().optional().default(false).describe("Append instead of overwrite"),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
     async ({ path: inputPath, content, append }, extra) => {
       const policy = loadPolicy();
@@ -315,7 +315,7 @@ export function registerFilesystemTools(server: McpServer): void {
         replacement: z.string().describe("Replacement string"),
         replaceAll: z.boolean().optional().default(false),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
     async ({ path: inputPath, target: findText, replacement, replaceAll }, extra) => {
       const policy = loadPolicy();
@@ -373,7 +373,7 @@ export function registerFilesystemTools(server: McpServer): void {
         destination: z.string().optional().describe("Destination path for copy/move"),
         permanent: z.boolean().optional().default(false).describe("For delete: permanently remove instead of moving to Trash"),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
     async ({ operation, path: inputPath, destination, permanent }, extra) => {
       const policy = loadPolicy();

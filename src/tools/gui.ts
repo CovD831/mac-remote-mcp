@@ -193,7 +193,7 @@ export function registerGuiTools(server: McpServer): void {
         deltaY: z.number().int().optional().describe("Vertical pixel scroll delta (negative=down, positive=up)"),
         deltaX: z.number().int().optional().default(0).describe("Horizontal pixel scroll delta"),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
     async ({ action, x, y, coordinateSpace, text, hotkey, deltaY, deltaX }, extra) => {
       const summaryParts: string[] = [action];
