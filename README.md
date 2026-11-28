@@ -1,54 +1,24 @@
 # Mac Remote MCP
 
-**让 Gemini 网页版 / 手机端直接操控你的 Mac。**
+让 Gemini 网页版 / 手机端用上你 Mac 上的文件和软件。
 
-专为 **Gemini（Custom Apps / Developer Mode）** 设计的轻量级 macOS 远程控制 MCP 服务：一条命令完成部署，原生菜单栏 App 完成全部配置，之后你就可以在任何设备上打开 Gemini，让它读文件、跑命令、截屏、操作 GUI——就像坐在 Mac 前一样。
+装好之后，在手机或任何一台电脑上打开 Gemini，就能让它读你 Mac 上的文件、跑命令、截屏、点按钮。不用守在电脑前，也不用自己折腾配置。
 
-> A lightweight MCP server that connects Gemini Web / Mobile to your Mac — Streamable HTTP, full OAuth 2.1, a native menu-bar app, and a three-level local approval system so a remote AI never acts without your rules.
+## 界面预览
 
----
+| 4 步顺序配置向导 | 安全策略与白名单 |
+| :---: | :---: |
+| ![配置向导](docs/screenshots/01-setup-wizard.png) | ![安全策略](docs/screenshots/02-security-policy.png) |
 
-## 为什么做这个
+| 右上角状态栏小窗 | Gemini 悬浮接入助手（用完自动关闭） |
+| :---: | :---: |
+| ![状态栏小窗](docs/screenshots/03-menubar-popover.png) | ![悬浮接入助手](docs/screenshots/04-floating-hud.png) |
 
-Gemini 网页版和手机端本身很强，但它碰不到你本地的 Mac：文件在本地、软件在本地、正在跑的工作也在本地。
+## 怎么用
 
-Mac Remote MCP 把这层打通，而且把**控制权留在本地**：
+就三步：
 
-- 远程入口必须经过 OAuth 2.1 授权，所有请求都要带有效 Token
-- 能执行什么，由**本地**的三档审批模式决定，远程端改不了
-- 一键紧急暂停，随时切断一切远程工具执行
-
-## 功能一览
-
-- **一键部署**：`npm run setup` 自动检查环境、补装依赖、编译原生组件并启动 App（也可双击 `Mac Remote MCP 一键部署.command`）
-- **原生菜单栏 App**：纯 SwiftUI 编写，常驻右上角状态栏，极低内存占用，不占浏览器标签页；配置、切换模式、复制 MCP URL 都在小面板里完成
-- **标准 MCP 协议**：Streamable HTTP 传输，兼容 MCP 客户端规范
-- **完整 OAuth 2.1**：PKCE S256 + RFC 9728 / RFC 8414 / RFC 7591 动态客户端注册，与 Gemini Developer Mode 的接入方式对齐
-- **三种公网隧道任选**：ngrok 固定域名（推荐）、Cloudflare Tunnel、Tailscale Funnel
-- **三档本地审批**：`strict` / `auto` / `turbo` + 紧急暂停（见下方安全边界）
-- **开机自启**：LaunchAgent 托管后台服务，重启 Mac 后自动恢复
-
-## 提供的工具（17 个）
-
-连接后，Gemini 可以调用以下工具：
-
-| 类别 | 工具 |
-| --- | --- |
-| 文件 | `list_directory`、`read_file`、`write_file`、`edit_file`、`file_ops`、`search_files` |
-| 系统 | `system_info`、`run_shell`、`run_applescript`、`open_application`、`send_notification`、`clipboard` |
-| GUI | `take_screenshot`、`list_windows`、`get_ui_elements`、`gui_action` |
-| 策略 | `get_policy_status`（只读查看当前审批模式；远程端无法修改） |
-
-## 快速开始
-
-### 环境要求
-
-- macOS（Apple Silicon / Intel 均可）
-- Node.js ≥ 20（缺失时部署脚本会尝试通过 Homebrew 自动安装）
-- Xcode Command Line Tools（提供 Swift 编译器）：`xcode-select --install`
-- 一个公网隧道：ngrok 账号（固定域名）、Cloudflare Tunnel 或 Tailscale 三选一
-
-### 1. 一键部署
+**1. 一条命令部署**
 
 ```bash
 git clone https://github.com/CovD831/mac-remote-mcp.git
@@ -56,54 +26,42 @@ cd mac-remote-mcp
 npm run setup
 ```
 
-部署脚本会自动完成：环境检查 → 安装依赖 → 编译原生 Swift 辅助工具与 `Mac Remote MCP.app` → 启动后台服务并打开 App。
+缺的东西脚本会自己补（比如 ngrok、依赖），编译完会自动打开 App。懒得敲命令的话，双击 `Mac Remote MCP 一键部署.command` 也一样。
 
-### 2. 在 App 里按顺序完成四步配置
+需要：macOS、Node.js 20+（没有会自动装）、`xcode-select --install`。
 
-首次启动会自动弹出配置窗口，按 1 → 2 → 3 → 4 点完即可，全程不用回终端：
+**2. 在 App 里点完四步**
 
-1. **配置公网域名隧道**：三选一，填入域名后点「保存并启动隧道」（Tailscale 可自动探测 `*.ts.net` 域名）
-2. **接入 Gemini 并完成 OAuth 授权**：点「打开 Gemini 并启动悬浮助手」，App 会自动复制 MCP URL 并打开 `gemini.google.com/devmode`；在授权页粘贴口令，点「允许并连接」
-3. **授予 macOS 系统权限**：点「立即授权」触发系统原生授权（截图与键鼠操控按需开启），授权后 App 自动侦测变绿
-4. **开启开机自启并收起至状态栏**：打开 LaunchAgent 开关，点「完成并收起至右上角状态栏」
+App 第一次打开就是配置向导，照着顺序点，不用碰终端：
 
-之后日常的模式切换、紧急暂停、复制 URL，都在状态栏小面板里 1 秒完成。
+1. 选一个隧道（ngrok / Cloudflare / Tailscale），填域名，保存
+2. 点一下打开 Gemini，粘贴口令，点允许
+3. 给 App 授一下系统权限（截图、键鼠，按需开）
+4. 开开机自启，收起——之后它就常驻右上角状态栏了
 
-<!-- 截图待补充：docs/screenshots/（菜单栏面板 / 配置窗口 / Gemini 连接成功） -->
+**3. 回到 Gemini，开始使唤它**
 
-## 安全边界
+连上之后 Gemini 多了 17 个工具：读写文件、搜文件、跑 Shell 和 AppleScript、截屏、看窗口、模拟点击、发通知、读写剪贴板等等。直接用说话的方式交代任务就行。
 
-这是本项目的核心设计，请务必了解：
+## 安全这块
 
-- **远程入口（`127.0.0.1:3847`）**：通过公网隧道暴露 `/mcp` 与 OAuth 2.1 端点，所有请求必须携带有效 Bearer Token
-- **本地控制接口（`127.0.0.1:3848`）**：仅监听本机回环并校验 `Host` / `Origin`，只供本地 App 与 CLI 使用；**远程 Gemini 没有任何工具可以修改审批模式或关闭护栏**
-- **三档审批模式**：
-  - `strict`：仅只读探测免弹窗；写入、截图、Shell、AppleScript、GUI 操作均弹窗确认
-  - `auto`（默认）：只读、截图、`allowedRoots` 内读写、安全只读命令自动放行；高危操作弹窗确认
-  - `turbo`：免弹窗全自动执行；**仍硬性拦截** `~/.ssh`、`~/.aws`、`~/.gnupg`、钥匙串、`~/.gemini`、本服务 `data/` 目录及灾难性命令
-  - `paused`：紧急暂停后拒绝一切远程工具执行
+人不在电脑前，最怕 AI 乱动。控制权都在本地 App 手里，远程改不了：
+
+- **strict**：写文件、跑命令、截屏、点按钮，每一步都先弹窗问你
+- **auto**（默认）：看文件、截图这类只读操作直接放行；要动真格的才弹窗
+- **turbo**：全自动不弹窗。但 `~/.ssh`、钥匙串这类地方永远禁区，什么模式都碰不了
+- 随时可以在状态栏小窗里一键暂停，暂停后远程什么都干不了
+
+远程连接走 OAuth 2.1 授权，本地服务只监听本机，靠隧道（ngrok / Cloudflare / Tailscale）转发出去。
 
 ## 常用命令
 
 ```bash
-npm run setup              # 一键构建服务端与 Mac Remote MCP.app 并启动
-npm run build:app          # 仅重新编译 Mac Remote MCP.app
-npm run mode -- turbo      # 命令行切换模式 (strict|auto|turbo|pause|resume|status|revoke)
-npm run service:restart    # 重启 LaunchAgents 后台服务
-npm run service:uninstall  # 卸载开机后台自启
-npm test                   # 运行端到端测试
+npm run setup              # 一键部署
+npm run mode -- turbo      # 切模式：strict | auto | turbo | pause | resume
+npm run service:restart    # 重启后台服务
+npm run service:uninstall  # 卸载开机自启
+npm test                   # 跑测试
 ```
 
-## 项目结构
-
-```text
-src/            MCP 服务端（TypeScript）：OAuth 2.1、审批策略、工具实现
-  tools/        filesystem / shell / macos / gui 四组工具
-native/         原生 Swift：菜单栏 App 与 GUI 辅助工具
-scripts/        一键部署、隧道、LaunchAgent 安装/卸载脚本
-tests/          端到端测试
-```
-
-## 反馈
-
-欢迎提 Issue 或 PR：使用问题、隧道配置踩坑、新工具想法都可以。
+有问题欢迎提 Issue。

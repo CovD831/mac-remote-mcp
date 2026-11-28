@@ -30,7 +30,7 @@ export function registerGuiTools(server: McpServer): void {
           .describe("Optional logical capture rectangle"),
         maxWidth: z.number().int().min(400).max(2560).optional().default(1280),
       },
-      annotations: { readOnlyHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async ({ region, maxWidth }, extra) => {
       return runAuthorizedTool(
@@ -117,7 +117,7 @@ export function registerGuiTools(server: McpServer): void {
     {
       title: "List Visible Windows",
       description: "List visible on-screen macOS windows with app name, title, PID, and bounds.",
-      annotations: { readOnlyHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async (extra) => {
       return runAuthorizedTool(
@@ -145,7 +145,7 @@ export function registerGuiTools(server: McpServer): void {
         appName: z.string().optional().describe("Target app name (defaults to frontmost app)"),
         maxDepth: z.number().int().min(1).max(8).optional().default(4),
       },
-      annotations: { readOnlyHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async ({ appName, maxDepth }, extra) => {
       return runAuthorizedTool(
@@ -193,7 +193,7 @@ export function registerGuiTools(server: McpServer): void {
         deltaY: z.number().int().optional().describe("Vertical pixel scroll delta (negative=down, positive=up)"),
         deltaX: z.number().int().optional().default(0).describe("Horizontal pixel scroll delta"),
       },
-      annotations: { destructiveHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async ({ action, x, y, coordinateSpace, text, hotkey, deltaY, deltaX }, extra) => {
       const summaryParts: string[] = [action];

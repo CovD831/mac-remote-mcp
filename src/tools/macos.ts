@@ -78,7 +78,7 @@ export function registerMacOSTools(server: McpServer): void {
       title: "macOS System Info",
       description:
         "Inspect macOS version, CPU/memory, disk space, display dimensions, frontmost app, and Accessibility/Screen Recording permission status.",
-      annotations: { readOnlyHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async (extra) => {
       return runAuthorizedTool(
@@ -135,7 +135,7 @@ export function registerMacOSTools(server: McpServer): void {
         target: z.string().min(1).describe("Application name, https URL, or local file path"),
         appName: z.string().optional().describe("Optional specific app to open target with"),
       },
-      annotations: { destructiveHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async ({ target, appName }, extra) => {
       const policy = loadPolicy();
@@ -188,7 +188,7 @@ export function registerMacOSTools(server: McpServer): void {
         language: z.enum(["AppleScript", "JavaScript"]).optional().default("AppleScript"),
         timeoutSeconds: z.number().int().min(1).max(60).optional().default(20),
       },
-      annotations: { destructiveHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async ({ script, language, timeoutSeconds }, extra) => {
       const policy = loadPolicy();
@@ -230,6 +230,7 @@ export function registerMacOSTools(server: McpServer): void {
         action: z.enum(["read", "write"]),
         text: z.string().optional().describe("Text to copy when action='write'"),
       },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async ({ action, text }, extra) => {
       const tier: RiskTier = action === "read" ? "read" : "safe_write";
@@ -271,6 +272,7 @@ export function registerMacOSTools(server: McpServer): void {
         message: z.string().min(1).max(400),
         subtitle: z.string().max(100).optional(),
       },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
     async ({ title, message, subtitle }, extra) => {
       return runAuthorizedTool(

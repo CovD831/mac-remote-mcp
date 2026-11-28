@@ -23,7 +23,7 @@ export function createMcpServer(): McpServer {
       title: "Get Local Approval Policy Status",
       description:
         "Inspect the current local approval mode (strict/auto/turbo), paused state, and allowed directory roots. Note: Policy changes can ONLY be made locally by the Mac owner via the local dashboard or CLI.",
-      annotations: { readOnlyHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async () => {
       const policy = loadPolicy();

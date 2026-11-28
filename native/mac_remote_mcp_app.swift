@@ -742,7 +742,7 @@ struct MainAppWindowView: View {
     var onShowHud: () -> Void
     var onMinimizeToMenuBar: () -> Void
 
-    @State private var selectedTab: MainTab = .setup
+    @State private var selectedTab: MainTab
     @State private var expandedStep: Int = 1
     @State private var userSelectedStep = false
 
@@ -751,12 +751,28 @@ struct MainAppWindowView: View {
     @State private var tokenInput: String = ""
     @State private var syncedDomainOnce = false
 
-    @State private var draftRoots: [String] = []
+    @State private var draftRoots: [String]
     @State private var newRootInput: String = ""
-    @State private var draftSensitive: Bool = true
-    @State private var draftCatastrophic: Bool = true
-    @State private var draftTimeout: Int = 60
+    @State private var draftSensitive: Bool
+    @State private var draftCatastrophic: Bool
+    @State private var draftTimeout: Int
     @State private var syncedPolicyOnce = false
+
+    init(
+        store: MCPStore,
+        initialTab: MainTab = .setup,
+        onShowHud: @escaping () -> Void,
+        onMinimizeToMenuBar: @escaping () -> Void
+    ) {
+        self.store = store
+        self.onShowHud = onShowHud
+        self.onMinimizeToMenuBar = onMinimizeToMenuBar
+        self._selectedTab = State(initialValue: initialTab)
+        self._draftRoots = State(initialValue: store.allowedRoots)
+        self._draftSensitive = State(initialValue: store.protectSensitivePaths)
+        self._draftCatastrophic = State(initialValue: store.blockCatastrophicCommands)
+        self._draftTimeout = State(initialValue: store.dialogTimeoutSeconds)
+    }
 
     @State private var revealPass = false
     @State private var revealSecret = false
@@ -1708,6 +1724,127 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+}
+
+@MainActor
+func renderDemoScreenshots(to outDir: String) {
+    try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+
+    let demo = MCPStore()
+    demo.connected = true
+    demo.mode = "auto"
+    demo.paused = false
+    demo.allowedRoots = ["/Users/alex/Documents", "/Users/alex/Desktop", "/Users/alex/Projects"]
+    demo.protectSensitivePaths = true
+    demo.blockCatastrophicCommands = true
+    demo.dialogTimeoutSeconds = 60
+    demo.clientCount = 1
+    demo.activeTokens = 1
+    demo.ownerPassphrase = "demo-passphrase-9a8b7c"
+    demo.staticClientId = "gemini-static-demo"
+    demo.staticClientSecret = "demo-secret-token"
+    demo.tunnelProvider = "ngrok"
+    demo.tunnelDomain = "your-mac.ngrok-free.app"
+    demo.mcpUrl = "https://your-mac.ngrok-free.app/mcp"
+    demo.hasNgrok = true
+    demo.hasNgrokToken = true
+    demo.hasCloudflared = true
+    demo.hasTailscale = true
+    demo.autostartEnabled = true
+    demo.accessibilityGranted = true
+    demo.screenRecordingGranted = true
+    demo.audit = [
+        AuditItem(id: "1", ts: "2026-11-29T06:12:04Z", tool: "read_file", summary: "Read ~/Projects/README.md", tier: "read", mode: "auto", decision: "allowed_auto", durationMs: 11, error: nil),
+        AuditItem(id: "2", ts: "2026-11-29T06:11:48Z", tool: "list_directory", summary: "List ~/Desktop", tier: "read", mode: "auto", decision: "allowed_auto", durationMs: 8, error: nil),
+        AuditItem(id: "3", ts: "2026-11-29T06:10:31Z", tool: "run_shell", summary: "npm test", tier: "elevated", mode: "auto", decision: "allowed_user", durationMs: 420, error: nil),
+    ]
+
+    let wallpaper = ZStack {
+        LinearGradient(
+            colors: [
+                Color(red: 0.08, green: 0.11, blue: 0.18),
+                Color(red: 0.14, green: 0.17, blue: 0.26),
+                Color(red: 0.09, green: 0.12, blue: 0.17),
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        Circle()
+            .fill(Color(red: 0.25, green: 0.48, blue: 0.88).opacity(0.32))
+            .frame(width: 520, height: 520)
+            .blur(radius: 120)
+            .offset(x: -180, y: -120)
+        Circle()
+            .fill(Color(red: 0.56, green: 0.34, blue: 0.78).opacity(0.24))
+            .frame(width: 460, height: 460)
+            .blur(radius: 120)
+            .offset(x: 220, y: 140)
+    }
+
+    func save<V: View>(_ view: V, size: CGSize, filename: String) {
+        let framed = ZStack {
+            wallpaper
+            view
+                .preferredColorScheme(.dark)
+        }
+        .frame(width: size.width, height: size.height)
+
+        let renderer = ImageRenderer(content: framed)
+        renderer.scale = 2.0
+        if let cg = renderer.cgImage {
+            let rep = NSBitmapImageRep(cgImage: cg)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: "\(outDir)/\(filename)"))
+            }
+        }
+    }
+
+    // 1. Setup Wizard (show Step 1 open on a fresh-looking demo store)
+    let freshDemo = MCPStore()
+    freshDemo.connected = true
+    freshDemo.mode = "auto"
+    freshDemo.hasNgrok = true
+    freshDemo.hasCloudflared = true
+    freshDemo.hasTailscale = true
+    freshDemo.ownerPassphrase = "demo-passphrase-9a8b7c"
+
+    let wizardFrame = MainAppWindowView(store: freshDemo, initialTab: .setup, onShowHud: {}, onMinimizeToMenuBar: {})
+        .frame(width: 780, height: 600)
+        .background(Color(white: 0.12).opacity(0.72))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
+        .shadow(color: .black.opacity(0.42), radius: 28, y: 14)
+    save(wizardFrame, size: CGSize(width: 880, height: 680), filename: "01-setup-wizard.png")
+
+    // 2. Security Policy tab
+    let secFrame = MainAppWindowView(store: demo, initialTab: .security, onShowHud: {}, onMinimizeToMenuBar: {})
+        .frame(width: 780, height: 600)
+        .background(Color(white: 0.12).opacity(0.72))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
+        .shadow(color: .black.opacity(0.42), radius: 28, y: 14)
+    save(secFrame, size: CGSize(width: 880, height: 680), filename: "02-security-policy.png")
+
+    // 3. Top-right Menu Bar Liquid Card
+    let menuCard = MenuBarLiquidCardView(store: demo, onOpenApp: {}, onQuit: {})
+        .background(Color(white: 0.14).opacity(0.68), in: RoundedRectangle(cornerRadius: DS.rOuter, style: .continuous))
+    save(menuCard, size: CGSize(width: 440, height: 380), filename: "03-menubar-popover.png")
+
+    // 4. Floating Auto-Closing Gemini HUD
+    let hudCard = FloatingHudView(store: demo, urlPreCopied: true, onClose: {})
+        .background(Color(white: 0.14).opacity(0.68), in: RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
+    save(hudCard, size: CGSize(width: 440, height: 220), filename: "04-floating-hud.png")
+}
+
+if let idx = CommandLine.arguments.firstIndex(of: "--demo-screenshots"),
+   idx + 1 < CommandLine.arguments.count {
+    let outDir = CommandLine.arguments[idx + 1]
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    MainActor.assumeIsolated {
+        renderDemoScreenshots(to: outDir)
+    }
+    exit(0)
 }
 
 let app = NSApplication.shared
