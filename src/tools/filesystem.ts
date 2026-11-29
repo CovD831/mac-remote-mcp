@@ -315,16 +315,27 @@ export function registerFilesystemTools(server: McpServer): void {
     "edit_file",
     {
       title: "Edit File",
-      description: "Replace exact text inside an existing local file.",
+      description:
+        "Replace exact text inside an existing local file. Supports single edit (target + replacement) OR atomic multi-edit batch (edits array) to apply multiple changes in one call.",
       inputSchema: {
         path: z.string().describe("Target file path"),
-        target: z.string().min(1).describe("Exact string to find"),
-        replacement: z.string().describe("Replacement string"),
+        target: z.string().min(1).optional().describe("Exact string to find (for single edit)"),
+        replacement: z.string().optional().describe("Replacement string (for single edit)"),
         replaceAll: z.boolean().optional().default(false),
+        edits: z
+          .array(
+            z.object({
+              target: z.string().min(1),
+              replacement: z.string(),
+              replaceAll: z.boolean().optional().default(false),
+            })
+          )
+          .optional()
+          .describe("Batch multiple exact replacements atomically in a single call"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async ({ path: inputPath, target: findText, replacement, replaceAll }, extra) => {
+    async ({ path: inputPath, target: findText, replacement, replaceAll, edits }, extra) => {
       const policy = loadPolicy();
       const target = resolveSafePath(inputPath);
       const blocked = policy.protectSensitivePaths && isSensitivePath(target);
@@ -334,35 +345,52 @@ export function registerFilesystemTools(server: McpServer): void {
           ? "safe_write"
           : "elevated";
 
+      const ops: Array<{ target: string; replacement: string; replaceAll: boolean }> =
+        edits && edits.length > 0
+          ? edits.map((e) => ({ target: e.target, replacement: e.replacement, replaceAll: Boolean(e.replaceAll) }))
+          : findText !== undefined && replacement !== undefined
+            ? [{ target: findText, replacement, replaceAll: Boolean(replaceAll) }]
+            : [];
+
       return runAuthorizedTool(
         {
           tool: "edit_file",
-          summary: `Edit file ${target}`,
+          summary: `Edit file ${target} (${ops.length} op${ops.length === 1 ? "" : "s"})`,
           tier,
           blockReason: blocked ? `Editing protected sensitive path is blocked: ${target}` : undefined,
           context: { clientId: extra.authInfo?.clientId },
         },
         async () => {
+          if (ops.length === 0) {
+            return textResult("Provide either (target + replacement) or non-empty edits array.", true);
+          }
           if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
             return textResult(`File not found: ${target}`, true);
           }
-          const original = fs.readFileSync(target, "utf8");
-          const parts = original.split(findText);
-          const count = parts.length - 1;
-          if (count === 0) {
-            return textResult(`Target snippet not found in ${target}`, true);
+          let content = fs.readFileSync(target, "utf8");
+          let totalReplacements = 0;
+
+          for (let i = 0; i < ops.length; i++) {
+            const op = ops[i];
+            const parts = content.split(op.target);
+            const count = parts.length - 1;
+            if (count === 0) {
+              return textResult(`Edit #${i + 1}: target snippet not found in ${target} (no changes written).`, true);
+            }
+            if (count > 1 && !op.replaceAll) {
+              return textResult(
+                `Edit #${i + 1}: found ${count} occurrences of target in ${target}; provide a more specific snippet or set replaceAll=true (no changes written).`,
+                true
+              );
+            }
+            content = op.replaceAll
+              ? parts.join(op.replacement)
+              : content.replace(op.target, () => op.replacement);
+            totalReplacements += op.replaceAll ? count : 1;
           }
-          if (count > 1 && !replaceAll) {
-            return textResult(
-              `Found ${count} occurrences of target in ${target}; provide a more specific snippet or set replaceAll=true.`,
-              true
-            );
-          }
-          const updated = replaceAll
-            ? parts.join(replacement)
-            : original.replace(findText, () => replacement);
-          fs.writeFileSync(target, updated, "utf8");
-          return textResult(`Updated ${target} (${replaceAll ? count : 1} replacement(s)).`);
+
+          fs.writeFileSync(target, content, "utf8");
+          return textResult(`Updated ${target} (${totalReplacements} replacement(s) across ${ops.length} edit(s)).`);
         }
       );
     }

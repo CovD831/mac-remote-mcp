@@ -15,7 +15,14 @@ import {
 } from "./config.js";
 import { OAuthStore } from "./oauth.js";
 import { runHelper } from "./tools/macos.js";
-import { ApprovalMode, ServerConfig, ToolGroup } from "./types.js";
+import {
+  addWorkspaceChatFromAdmin,
+  addWorkspaceFromAdmin,
+  listWorkspacesForAdmin,
+  removeWorkspaceChatFromAdmin,
+  removeWorkspaceFromAdmin,
+} from "./tools/projects.js";
+import { ApprovalMode, AuditEntry, ServerConfig, ToolGroup } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -143,6 +150,38 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
     }));
     const tunnel = loadTunnelConfig();
 
+    const auditAll = readAudit(500);
+    const nowMs = Date.now();
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const todayMs = todayStart.getTime();
+    const weekMs = nowMs - 7 * 24 * 3600 * 1000;
+
+    let todayTokens = 0;
+    let weekTokens = 0;
+    let todayCalls = 0;
+    let weekCalls = 0;
+    const toolMap = new Map<string, { tokens: number; calls: number }>();
+
+    for (const entry of auditAll) {
+      const t = Date.parse(entry.ts);
+      if (!Number.isFinite(t) || t < weekMs) continue;
+      const est = entry.estimatedTokens ?? Math.max(1, Math.ceil((entry.summary || "").length * 0.4));
+      weekTokens += est;
+      weekCalls += 1;
+      if (t >= todayMs) {
+        todayTokens += est;
+        todayCalls += 1;
+      }
+      const prev = toolMap.get(entry.tool) || { tokens: 0, calls: 0 };
+      toolMap.set(entry.tool, { tokens: prev.tokens + est, calls: prev.calls + 1 });
+    }
+
+    const topTools = Array.from(toolMap.entries())
+      .map(([tool, v]) => ({ tool, tokens: v.tokens, calls: v.calls }))
+      .sort((a, b) => b.tokens - a.tokens)
+      .slice(0, 5);
+
     res.json({
       policy: loadPolicy(),
       oauth: store.getStats(),
@@ -179,7 +218,16 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
         adminPort: config.adminPort,
       },
       permissions,
-      audit: readAudit(100),
+      projects: listWorkspacesForAdmin(),
+      usage: {
+        source: "local_estimate",
+        todayTokens,
+        weekTokens,
+        todayCalls,
+        weekCalls,
+        topTools,
+      },
+      audit: auditAll.slice(0, 100),
     });
   });
 
@@ -512,6 +560,250 @@ ${progArgsXml}
   app.get("/api/audit", (req: Request, res: Response) => {
     const limit = Math.max(1, Math.min(500, Number(req.query.limit || 100)));
     res.json({ entries: readAudit(limit) });
+  });
+
+  app.post("/api/projects/add", (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const dirPath = String(body.path || "").trim();
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const aliases = Array.isArray(body.aliases) ? body.aliases.map((v) => String(v).trim()).filter(Boolean) : [];
+    if (!dirPath) {
+      res.status(400).json({ error: "path is required" });
+      return;
+    }
+    try {
+      const item = addWorkspaceFromAdmin(dirPath, name, aliases);
+      res.json({ ok: true, project: item, projects: listWorkspacesForAdmin() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/projects/remove", (req: Request, res: Response) => {
+    const id = String((req.body as Record<string, unknown>)?.id || "").trim();
+    if (!id) {
+      res.status(400).json({ error: "id is required" });
+      return;
+    }
+    const removed = removeWorkspaceFromAdmin(id);
+    res.json({ ok: removed, projects: listWorkspacesForAdmin() });
+  });
+
+  app.post("/api/projects/chat/add", (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const projectId = String(body.projectId || "").trim();
+    const title = String(body.title || "").trim();
+    const url = String(body.url || "").trim();
+    if (!projectId || !url) {
+      res.status(400).json({ error: "projectId and url are required" });
+      return;
+    }
+    try {
+      const chat = addWorkspaceChatFromAdmin(projectId, title, url);
+      res.json({ ok: true, chat, projects: listWorkspacesForAdmin() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/projects/chat/remove", (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const projectId = String(body.projectId || "").trim();
+    const chatId = String(body.chatId || "").trim();
+    if (!projectId || !chatId) {
+      res.status(400).json({ error: "projectId and chatId are required" });
+      return;
+    }
+    const removed = removeWorkspaceChatFromAdmin(projectId, chatId);
+    res.json({ ok: removed, projects: listWorkspacesForAdmin() });
+  });
+
+  async function isMacAppRunning(processName: string): Promise<boolean> {
+    try {
+      await execFileAsync("/usr/bin/pgrep", ["-x", processName], { timeout: 2000 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function queryRunningBrowsers(mode: "active" | "all"): Promise<string[]> {
+    const lines: string[] = [];
+    // Only query browsers that are actually running (avoids macOS "Choose Application" dialog for uninstalled apps)
+    const chromiumApps: Array<{ app: string; proc: string }> = [
+      { app: "Google Chrome", proc: "Google Chrome" },
+      { app: "Microsoft Edge", proc: "Microsoft Edge" },
+    ];
+
+    for (const { app, proc } of chromiumApps) {
+      if (!(await isMacAppRunning(proc))) continue;
+      const script =
+        mode === "active"
+          ? `tell application "${app}"
+               if (count of windows) > 0 then
+                 set tUrl to URL of active tab of front window
+                 set tTitle to title of active tab of front window
+                 if tUrl contains "gemini.google.com" then
+                   return tUrl & "|||" & tTitle
+                 end if
+               end if
+               return ""
+             end tell`
+          : `tell application "${app}"
+               set outLines to ""
+               repeat with w in windows
+                 repeat with t in tabs of w
+                   set tUrl to URL of t
+                   if tUrl contains "gemini.google.com/app" then
+                     set outLines to outLines & tUrl & "|||" & (title of t) & linefeed
+                   end if
+                 end repeat
+               end repeat
+               return outLines
+             end tell`;
+      try {
+        const { stdout } = await execFileAsync("/usr/bin/osascript", ["-e", script], { timeout: 4000 });
+        for (const l of stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+          lines.push(l);
+        }
+        if (mode === "active" && lines.length > 0) return lines;
+      } catch {
+        // ignore individual browser errors
+      }
+    }
+
+    if (await isMacAppRunning("Safari")) {
+      const script =
+        mode === "active"
+          ? `tell application "Safari"
+               if (count of windows) > 0 then
+                 set tUrl to URL of current tab of front window
+                 set tTitle to name of current tab of front window
+                 if tUrl contains "gemini.google.com" then
+                   return tUrl & "|||" & tTitle
+                 end if
+               end if
+               return ""
+             end tell`
+          : `tell application "Safari"
+               set outLines to ""
+               repeat with w in windows
+                 repeat with t in tabs of w
+                   set tUrl to URL of t
+                   if tUrl contains "gemini.google.com/app" then
+                     set outLines to outLines & tUrl & "|||" & (name of t) & linefeed
+                   end if
+                 end repeat
+               end repeat
+               return outLines
+             end tell`;
+      try {
+        const { stdout } = await execFileAsync("/usr/bin/osascript", ["-e", script], { timeout: 4000 });
+        for (const l of stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+          lines.push(l);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return lines;
+  }
+
+  app.post("/api/projects/chat/capture-browser", async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const projectId = String(body.projectId || "").trim();
+    const requireChatId = body.requireChatId === true;
+    if (!projectId) {
+      res.status(400).json({ error: "projectId is required" });
+      return;
+    }
+
+    try {
+      const found = await queryRunningBrowsers("active");
+      const [rawUrl = "", rawTitle = ""] = (found[0] || "").split("|||");
+      const url = rawUrl.trim();
+      const title = rawTitle.replace(/\s*[-–|]\s*Google Gemini\s*$/i, "").trim() || "Gemini 对话";
+      if (!url || !url.includes("gemini.google.com")) {
+        res.json({ ok: false, found: false, reason: "当前浏览器前沿标签页不是 Gemini 对话页面" });
+        return;
+      }
+      if (requireChatId && !/gemini\.google\.com\/app\/[a-zA-Z0-9_-]{6,}/.test(url)) {
+        res.json({ ok: false, found: false, pending: true, reason: "新会话尚未生成固定链接" });
+        return;
+      }
+      const chat = addWorkspaceChatFromAdmin(projectId, title, url);
+      res.json({ ok: true, found: true, chat, projects: listWorkspacesForAdmin() });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/projects/chat/scan-browser", async (req: Request, res: Response) => {
+    const autoAssign = (req.body as Record<string, unknown>)?.autoAssign !== false;
+    try {
+      const rawLines = await queryRunningBrowsers("all");
+      const seen = new Set<string>();
+      const workspaces = listWorkspacesForAdmin();
+      const linkedUrls = new Set<string>();
+      for (const w of workspaces) {
+        for (const c of w.chats || []) linkedUrls.add(c.url);
+      }
+
+      let autoAssignedCount = 0;
+      const tabs: Array<{
+        title: string;
+        url: string;
+        matchedProjectId: string | null;
+        matchedProjectName: string | null;
+        alreadyLinked: boolean;
+      }> = [];
+
+      for (const line of rawLines) {
+        const [rawUrl = "", rawTitle = ""] = line.split("|||");
+        const url = rawUrl.trim();
+        if (!url || seen.has(url)) continue;
+        seen.add(url);
+        const title = rawTitle.replace(/\s*[-–|]\s*Google Gemini\s*$/i, "").trim() || "Gemini 对话";
+        const titleLower = title.toLowerCase();
+
+        // Match against workspace name or aliases
+        let matched = workspaces.find((w) => {
+          const keys = [w.name, ...(w.aliases || [])].filter((k) => k.trim().length >= 2);
+          return keys.some((k) => titleLower.includes(k.toLowerCase()));
+        });
+
+        let alreadyLinked = linkedUrls.has(url);
+        if (autoAssign && matched && !alreadyLinked) {
+          try {
+            addWorkspaceChatFromAdmin(matched.id, title, url);
+            linkedUrls.add(url);
+            alreadyLinked = true;
+            autoAssignedCount++;
+          } catch {
+            // ignore
+          }
+        }
+
+        tabs.push({
+          title,
+          url,
+          matchedProjectId: matched?.id || null,
+          matchedProjectName: matched?.name || null,
+          alreadyLinked,
+        });
+      }
+
+      res.json({
+        ok: true,
+        totalTabs: tabs.length,
+        autoAssignedCount,
+        tabs,
+        projects: listWorkspacesForAdmin(),
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   function readLocalPkgInfo(): { version: string; repo: string } {

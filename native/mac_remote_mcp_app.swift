@@ -51,6 +51,52 @@ struct PermInfo: Codable {
     var screenRecording: Bool?
 }
 
+struct ScannedBrowserTab: Codable, Identifiable {
+    var title: String
+    var url: String
+    var matchedProjectId: String?
+    var matchedProjectName: String?
+    var alreadyLinked: Bool
+    var id: String { url }
+}
+
+struct ProjectChatLink: Codable, Identifiable {
+    var id: String
+    var title: String
+    var url: String
+    var addedAt: String
+}
+
+struct WorkspaceItem: Codable, Identifiable {
+    var id: String
+    var name: String
+    var aliases: [String]
+    var path: String
+    var updatedAt: String
+    var lastSummary: String?
+    var chats: [ProjectChatLink]?
+    var rulesFile: String?
+    var hasHandoff: Bool?
+    var handoffContent: String?
+    var continuationPrompt: String?
+}
+
+struct ToolUsageItem: Codable, Identifiable {
+    var tool: String
+    var tokens: Int
+    var calls: Int
+    var id: String { tool }
+}
+
+struct UsageSummary: Codable {
+    var source: String?
+    var todayTokens: Int
+    var weekTokens: Int
+    var todayCalls: Int
+    var weekCalls: Int
+    var topTools: [ToolUsageItem]?
+}
+
 struct AuditItem: Codable, Identifiable {
     var id: String
     var ts: String
@@ -60,6 +106,7 @@ struct AuditItem: Codable, Identifiable {
     var mode: String
     var decision: String
     var durationMs: Int
+    var estimatedTokens: Int?
     var error: String?
 }
 
@@ -70,6 +117,8 @@ struct AdminStateResponse: Codable {
     var tunnel: TunnelInfo?
     var environment: EnvInfo?
     var permissions: PermInfo?
+    var projects: [WorkspaceItem]?
+    var usage: UsageSummary?
     var audit: [AuditItem]?
 }
 
@@ -503,6 +552,10 @@ final class MCPStore: ObservableObject {
 
     @Published var accessibilityGranted: Bool = false
     @Published var screenRecordingGranted: Bool = false
+    @Published var projects: [WorkspaceItem] = []
+    @Published var scannedTabs: [ScannedBrowserTab] = []
+    @Published var scanningBrowserTabs: Bool = false
+    @Published var usage: UsageSummary? = nil
     @Published var audit: [AuditItem] = []
 
     @Published var busyTunnel = false
@@ -702,6 +755,8 @@ final class MCPStore: ObservableObject {
                 self.backendAccessibility = decoded.permissions?.accessibility ?? false
                 self.backendScreenRecording = decoded.permissions?.screenRecording ?? false
                 self.refreshLocalPermissions()
+                if let p = decoded.projects { self.projects = p }
+                self.usage = decoded.usage
                 self.audit = decoded.audit ?? []
 
                 if prevPaused != self.paused {
@@ -958,6 +1013,108 @@ final class MCPStore: ObservableObject {
         if let u = URL(string: raw) { NSWorkspace.shared.open(u) }
     }
 
+    func openFolder(_ path: String) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    func addWorkspace(path: String, name: String) {
+        postJSON("/api/projects/add", body: ["path": path, "name": name]) { ok, json in
+            self.showToast(ok ? "已添加工作区" : ((json["error"] as? String) ?? "添加失败"))
+        }
+    }
+
+    func removeWorkspace(id: String) {
+        postJSON("/api/projects/remove", body: ["id": id]) { ok, _ in
+            if ok { self.showToast("已移除工作区") }
+        }
+    }
+
+    func addWorkspaceChat(projectId: String, title: String, url: String, onDone: ((Bool) -> Void)? = nil) {
+        postJSON("/api/projects/chat/add", body: ["projectId": projectId, "title": title, "url": url]) { ok, json in
+            self.showToast(ok ? "已关联对话链接" : ((json["error"] as? String) ?? "关联失败"))
+            onDone?(ok)
+        }
+    }
+
+    func removeWorkspaceChat(projectId: String, chatId: String) {
+        postJSON("/api/projects/chat/remove", body: ["projectId": projectId, "chatId": chatId]) { ok, _ in
+            if ok { self.showToast("已取消关联") }
+        }
+    }
+
+    func scanBrowserTabs() {
+        guard !scanningBrowserTabs else { return }
+        scanningBrowserTabs = true
+        postJSON("/api/projects/chat/scan-browser", body: ["autoAssign": true]) { ok, json in
+            self.scanningBrowserTabs = false
+            guard ok else {
+                self.showToast((json["error"] as? String) ?? "扫描浏览器标签页失败")
+                return
+            }
+            let total = (json["totalTabs"] as? Int) ?? 0
+            let autoCount = (json["autoAssignedCount"] as? Int) ?? 0
+            if let rawTabs = json["tabs"] as? [[String: Any]],
+               let data = try? JSONSerialization.data(withJSONObject: rawTabs),
+               let decoded = try? JSONDecoder().decode([ScannedBrowserTab].self, from: data) {
+                self.scannedTabs = decoded.filter { !$0.alreadyLinked }
+            }
+            if total == 0 {
+                self.showToast("当前浏览器未检测到已打开的 Gemini 对话标签页")
+            } else if autoCount > 0 {
+                self.showToast("已扫描 \(total) 个标签页，自动归并 \(autoCount) 个到对应工作区")
+            } else {
+                self.showToast("已扫描 \(total) 个 Gemini 标签页，可在下方一键归入工作区")
+            }
+        }
+    }
+
+    func assignScannedTab(_ tab: ScannedBrowserTab, to projectId: String) {
+        addWorkspaceChat(projectId: projectId, title: tab.title, url: tab.url) { ok in
+            if ok {
+                self.scannedTabs.removeAll { $0.url == tab.url }
+            }
+        }
+    }
+
+    func captureBrowserChat(projectId: String, requireChatId: Bool = false, silent: Bool = false, onCaptured: ((Bool) -> Void)? = nil) {
+        postJSON("/api/projects/chat/capture-browser", body: [
+            "projectId": projectId,
+            "requireChatId": requireChatId
+        ]) { ok, json in
+            let found = ok && ((json["found"] as? Bool) ?? false)
+            if found {
+                if !silent {
+                    self.showToast("已自动抓取当前浏览器 Gemini 对话")
+                } else {
+                    self.showToast("已自动将新会话归入当前工作区")
+                }
+            } else if !silent {
+                self.showToast((json["reason"] as? String) ?? "未检测到已打开的 Gemini 对话标签页")
+            }
+            onCaptured?(found)
+        }
+    }
+
+    func resumeWorkspaceInGemini(_ proj: WorkspaceItem) {
+        let prompt = proj.continuationPrompt
+            ?? "请先通过 Local Bridge 调用 get_project_context(\"\(proj.name)\") 读取项目规范与最新进度，然后继续推进。"
+        copyRaw(prompt)
+        openURL("https://gemini.google.com/app")
+        showToast("已复制「\(proj.name)」续接指令并打开 Gemini，粘贴发送后将自动归入工作区")
+
+        // Gently poll active browser tab after user pastes & sends to auto-link the newly created /app/<id> chat
+        let delays: [Double] = [12.0, 26.0, 44.0]
+        var captured = false
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, !captured else { return }
+                self.captureBrowserChat(projectId: proj.id, requireChatId: true, silent: true) { ok in
+                    if ok { captured = true }
+                }
+            }
+        }
+    }
+
     private func readLocalRepoAndVersion() -> (repo: String, version: String) {
         let root = (Bundle.main.object(forInfoDictionaryKey: "MacRemoteMCPProjectRoot") as? String)
             ?? (NSHomeDirectory() + "/Documents/flow/mac-remote-mcp")
@@ -1201,21 +1358,61 @@ struct MenuBarLiquidCardView: View {
                 label: { $0.label }
             )
 
-            // 3. Two Primary Controls (Copy URL + Pause/Resume)
+            // 3. Two Primary Controls (Quick Resume Workspace + Pause/Resume)
             HStack(spacing: DS.sm) {
-                CopyPillButton(
-                    title: "复制地址",
-                    value: store.mcpUrl,
-                    primary: true,
-                    onCopy: { store.copyRaw($0) }
-                )
-                .frame(maxWidth: .infinity)
+                if let primaryProj = store.projects.first {
+                    HStack(spacing: 2) {
+                        Button {
+                            store.resumeWorkspaceInGemini(primaryProj)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text("续接 · \(primaryProj.name)")
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+                        .help("复制「\(primaryProj.name)」续接指令并打开 Gemini 新会话")
+
+                        if store.projects.count > 1 {
+                            Menu {
+                                ForEach(store.projects) { proj in
+                                    Button("续接 · \(proj.name)") {
+                                        store.resumeWorkspaceInGemini(proj)
+                                    }
+                                }
+                                Divider()
+                                Button("管理全部工作区...", action: onOpenApp)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .frame(width: 24, height: 26)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .help("切换其他工作区续接")
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                } else {
+                    Button {
+                        onOpenApp()
+                    } label: {
+                        Text("添加工作区")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+                }
 
                 Button {
                     store.togglePause()
                 } label: {
                     Text(store.paused ? "恢复" : "暂停")
-                        .frame(maxWidth: .infinity)
+                        .frame(width: 58)
                 }
                 .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
             }
@@ -1312,6 +1509,7 @@ struct MenuBarLiquidCardView: View {
 
 enum MainTab: String, CaseIterable, Identifiable {
     case setup = "配置"
+    case workspaces = "工作区"
     case security = "安全"
     case activity = "凭证与日志"
     var id: String { rawValue }
@@ -1365,6 +1563,10 @@ struct MainAppWindowView: View {
     @State private var revealPass = false
     @State private var revealSecret = false
     @State private var auditQuery = ""
+    @State private var addingChatForProjectId: String? = nil
+    @State private var expandedHandoffProjectId: String? = nil
+    @State private var chatTitleInput = ""
+    @State private var chatUrlInput = ""
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
@@ -1393,7 +1595,7 @@ struct MainAppWindowView: View {
                         selection: $selectedTab,
                         label: { $0.rawValue }
                     )
-                    .frame(width: 276)
+                    .frame(width: 328)
 
                     Spacer()
 
@@ -1444,6 +1646,8 @@ struct MainAppWindowView: View {
                         switch selectedTab {
                         case .setup:
                             progressiveSetupView
+                        case .workspaces:
+                            workspacesView
                         case .security:
                             securityView
                         case .activity:
@@ -1954,6 +2158,325 @@ struct MainAppWindowView: View {
         .buttonStyle(.plain)
     }
 
+    // MARK: - Local Workspaces Hub (Anchor Gemini Web Chats to Local Folders)
+
+    private var workspacesView: some View {
+        VStack(alignment: .leading, spacing: DS.xl) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("本地工作区")
+                        .font(.system(size: 22, weight: .semibold))
+                        .tracking(-0.4)
+                    Text("以本地文件夹为中心整理关联的 Gemini 网页版对话，换新会话时一键复制续接指令。")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    store.scanBrowserTabs()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "safari")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(store.scanningBrowserTabs ? "扫描中..." : "扫描浏览器会话")
+                    }
+                }
+                .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                .disabled(store.scanningBrowserTabs)
+                .help("读取已打开的 Chrome / Edge / Safari 中的 Gemini 标签页并自动按名称归并到工作区")
+
+                Button {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = false
+                    panel.canChooseDirectories = true
+                    panel.allowsMultipleSelection = false
+                    panel.prompt = "添加为工作区"
+                    if panel.runModal() == .OK, let url = panel.url {
+                        store.addWorkspace(path: url.path, name: url.lastPathComponent)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("添加文件夹")
+                    }
+                }
+                .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+            }
+
+            if !store.scannedTabs.isEmpty && !store.projects.isEmpty {
+                FrostedCard(cornerRadius: DS.rCard, padding: DS.md) {
+                    VStack(alignment: .leading, spacing: DS.sm) {
+                        HStack {
+                            Text("已扫描到 \(store.scannedTabs.count) 个未归类的 Gemini 标签页")
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Spacer()
+                            Button("收起") { store.scannedTabs = [] }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(store.scannedTabs) { tab in
+                            HStack(spacing: DS.sm) {
+                                Text(tab.title)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                Spacer()
+                                Menu {
+                                    ForEach(store.projects) { proj in
+                                        Button("归入「\(proj.name)」") {
+                                            store.assignScannedTab(tab, to: proj.id)
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text("归入工作区")
+                                        Image(systemName: "chevron.down").font(.system(size: 9))
+                                    }
+                                    .font(.system(size: 11.5, weight: .medium))
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                            }
+                            Divider().opacity(0.14)
+                        }
+                    }
+                }
+            }
+
+            if store.projects.isEmpty {
+                FrostedCard(cornerRadius: DS.rCard, padding: DS.xxl) {
+                    VStack(spacing: DS.md) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 26))
+                            .foregroundStyle(.secondary)
+                        Text("尚未登记本地工作区")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("点击右上角「添加文件夹」，或在对话里让 AI 调用 save_project_handoff 自动登记。")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, DS.md)
+                }
+            } else {
+                VStack(spacing: DS.md) {
+                    ForEach(store.projects) { proj in
+                        workspaceCard(proj)
+                    }
+                }
+            }
+        }
+    }
+
+    private func workspaceCard(_ proj: WorkspaceItem) -> some View {
+        let promptText = proj.continuationPrompt ?? "请先通过 Local Bridge 调用 get_project_context(\"\(proj.name)\") 读取项目规范与最新进度，然后继续推进。"
+        let chats = proj.chats ?? []
+        let isAdding = addingChatForProjectId == proj.id
+
+        return FrostedCard(cornerRadius: DS.rCard, padding: DS.lg) {
+            VStack(alignment: .leading, spacing: DS.md) {
+                HStack(alignment: .top, spacing: DS.sm) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: DS.sm) {
+                            Text(proj.name)
+                                .font(.system(size: 15, weight: .semibold))
+                                .tracking(-0.2)
+                            if let rule = proj.rulesFile, !rule.isEmpty {
+                                Text(rule)
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.primary.opacity(0.07)))
+                            }
+                            if proj.hasHandoff == true {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        expandedHandoffProjectId = (expandedHandoffProjectId == proj.id) ? nil : proj.id
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text(expandedHandoffProjectId == proj.id ? "收起进度" : "查看进度")
+                                        Image(systemName: expandedHandoffProjectId == proj.id ? "chevron.up" : "chevron.down")
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                    }
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(Color.green.opacity(0.9))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.green.opacity(0.12)))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        Text(proj.path)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("访达") { store.openFolder(proj.path) }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Button("移除") { store.removeWorkspace(id: proj.id) }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+
+                if expandedHandoffProjectId == proj.id, let fullHandoff = proj.handoffContent, !fullHandoff.isEmpty {
+                    ScrollView {
+                        Text(fullHandoff)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 180)
+                    .padding(DS.md)
+                    .background(
+                        RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
+                            .fill(Color.primary.opacity(0.045))
+                    )
+                } else if let summary = proj.lastSummary, !summary.isEmpty {
+                    Text(summary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .padding(DS.sm)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
+                                .fill(Color.primary.opacity(0.04))
+                        )
+                }
+
+                HStack(spacing: DS.sm) {
+                    CopyPillButton(
+                        title: "复制续接指令",
+                        value: promptText,
+                        primary: false,
+                        onCopy: {
+                            store.copyRaw($0)
+                            store.showToast("已复制续接指令，粘贴到新会话即可接棒")
+                        }
+                    )
+                    Button {
+                        store.resumeWorkspaceInGemini(proj)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("新开 Gemini 续接")
+                        }
+                    }
+                    .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+
+                    Spacer()
+
+                    Button {
+                        store.captureBrowserChat(projectId: proj.id, requireChatId: false, silent: false)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 10.5))
+                            Text("抓取当前对话")
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("自动读取 Chrome / Edge / Safari 当前打开的 Gemini 标签页并关联到此工作区")
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            if isAdding {
+                                addingChatForProjectId = nil
+                            } else {
+                                addingChatForProjectId = proj.id
+                                chatTitleInput = ""
+                                chatUrlInput = ""
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: isAdding ? "xmark" : "link.badge.plus")
+                                .font(.system(size: 10.5))
+                            Text(isAdding ? "取消" : "手动添加")
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if isAdding {
+                    HStack(spacing: DS.sm) {
+                        RecessedField(placeholder: "粘贴 https://gemini.google.com/app/...（标题自动生成）", text: $chatUrlInput)
+                        Button("保存") {
+                            let autoTitle = chatTitleInput.trimmingCharacters(in: .whitespaces).isEmpty
+                                ? "\(proj.name) 对话"
+                                : chatTitleInput
+                            store.addWorkspaceChat(projectId: proj.id, title: autoTitle, url: chatUrlInput) { ok in
+                                if ok {
+                                    addingChatForProjectId = nil
+                                    chatTitleInput = ""
+                                    chatUrlInput = ""
+                                }
+                            }
+                        }
+                        .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+                        .disabled(chatUrlInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+
+                if !chats.isEmpty {
+                    Divider().opacity(0.18)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("关联的网页版对话（\(chats.count)）")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        ForEach(chats) { chat in
+                            HStack(spacing: DS.sm) {
+                                Button {
+                                    store.openURL(chat.url)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "bubble.left.and.bubble.right")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.secondary)
+                                        Text(chat.title)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .lineLimit(1)
+                                        Text(chat.url)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                                Button {
+                                    store.removeWorkspaceChat(projectId: proj.id, chatId: chat.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Security View
 
     private var securityView: some View {
@@ -2114,6 +2637,62 @@ struct MainAppWindowView: View {
                         Spacer()
                         Button("撤销全部令牌") { store.revokeAllTokens() }
                             .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                    }
+                }
+            }
+
+            if let u = store.usage {
+                FrostedCard(cornerRadius: DS.rCard, padding: DS.lg) {
+                    VStack(alignment: .leading, spacing: DS.md) {
+                        HStack {
+                            Text("MCP 本地传输估算")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text("local_estimate")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            Spacer()
+                            Button("Gemini 官方限额 ↗") {
+                                store.openURL("https://gemini.google.com/app")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        }
+
+                        HStack(spacing: DS.xl) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("今日估算 Token")
+                                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                                Text("\(u.todayTokens)（\(u.todayCalls) 次调用）")
+                                    .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("近 7 天估算 Token")
+                                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                                Text("\(u.weekTokens)（\(u.weekCalls) 次调用）")
+                                    .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                            }
+                            Spacer()
+                        }
+
+                        if let tops = u.topTools, !tops.isEmpty {
+                            Divider().opacity(0.18)
+                            HStack(spacing: DS.sm) {
+                                Text("最吃上下文：")
+                                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                                ForEach(tops.prefix(3)) { t in
+                                    Text("\(t.tool) ~\(t.tokens)")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                                }
+                                Spacer()
+                            }
+                        }
                     }
                 }
             }

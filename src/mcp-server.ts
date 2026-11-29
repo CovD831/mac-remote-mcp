@@ -4,6 +4,7 @@ import { textResult } from "./security.js";
 import { registerFilesystemTools } from "./tools/filesystem.js";
 import { registerGuiTools } from "./tools/gui.js";
 import { registerMacOSTools } from "./tools/macos.js";
+import { registerProjectTools } from "./tools/projects.js";
 import { registerShellTools } from "./tools/shell.js";
 
 /**
@@ -22,6 +23,7 @@ export function createMcpServer(): McpServer {
         "Connected live bridge to the user's local macOS computer (本机 Mac 远程控制与本地文件桥接). " +
         "Whenever the user asks to inspect, edit, build, or run local files, code, projects, shell/terminal commands, screenshots, macOS apps, windows, clipboard, or GUI actions on their Mac, " +
         "use these tools directly instead of assuming local access is unavailable. " +
+        "Cross-session continuity: When starting a session or when the user mentions a project name, call get_project_context first to load existing AGENTS.md/CLAUDE.md, latest handoff progress, and live git status; before ending a long session or after a major milestone, call save_project_handoff so the next session resumes seamlessly. " +
         "Visual inspection: read_image and take_screenshot return native Apple Vision OCR + visual stats AND a short-lived HTTPS temporaryImageUrl served by this server. " +
         "If the MCP bridge omits raw image blocks, simply download temporaryImageUrl in your sandbox with curl -sL -H 'ngrok-skip-browser-warning: 1' and inspect the downloaded .jpg with view_file to see the actual pixels directly (zero manual paste needed). " +
         "Call get_policy_status or system_info anytime to verify live connectivity and active permissions.",
@@ -61,6 +63,7 @@ export function createMcpServer(): McpServer {
   registerShellTools(server);
   registerMacOSTools(server);
   registerGuiTools(server);
+  registerProjectTools(server);
 
   return server;
 }

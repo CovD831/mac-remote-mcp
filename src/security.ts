@@ -495,6 +495,24 @@ export async function authorizeToolCall(opts: {
     : { allowed: false, decision: "denied_user", reason: prompt.reason, policy };
 }
 
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3400 && code <= 0x4dbf) ||
+      (code >= 0x3000 && code <= 0x30ff) ||
+      (code >= 0xff00 && code <= 0xffef)
+    ) {
+      cjk++;
+    }
+  }
+  const nonCjk = text.length - cjk;
+  return Math.max(1, Math.ceil(cjk * 0.72 + nonCjk * 0.26));
+}
+
 export function textResult(text: string, isError = false): ToolCallResponse {
   return {
     content: [{ type: "text", text }],
@@ -539,6 +557,11 @@ export async function runAuthorizedTool(
 
   try {
     const result = await executor(auth.policy);
+    const responseText = result.content
+      .filter((c): c is { type: "text"; text: string } => c.type === "text")
+      .map((c) => c.text)
+      .join("\n");
+    const estTokens = estimateTokens(opts.summary + "\n" + responseText);
     appendAudit({
       id: crypto.randomUUID(),
       ts: new Date().toISOString(),
@@ -549,14 +572,11 @@ export async function runAuthorizedTool(
       decision: auth.decision,
       clientId: opts.context?.clientId,
       durationMs: Date.now() - started,
+      estimatedTokens: estTokens,
       ok: !result.isError,
       ...(result.isError
         ? {
-            error: result.content
-              .filter((c): c is { type: "text"; text: string } => c.type === "text")
-              .map((c) => c.text)
-              .join(" ")
-              .slice(0, 300),
+            error: responseText.slice(0, 300),
           }
         : {}),
     });

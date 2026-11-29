@@ -51,6 +51,7 @@ export interface AuditEntry {
   decision: AuditDecision;
   clientId?: string;
   durationMs: number;
+  estimatedTokens?: number;
   ok: boolean;
   error?: string;
 }
