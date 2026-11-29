@@ -1,6 +1,6 @@
 {
   "name": "mac-remote-mcp",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "repository": "CovD831/mac-remote-mcp",
   "description": "Remote macOS control MCP server with Streamable HTTP, OAuth 2.1 DCR, and Antigravity-style approval modes for Gemini Web/Mobile",
   "private": true,

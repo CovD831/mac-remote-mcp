@@ -164,19 +164,70 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
 </plist>
 EOF
 
-# Prefer a stable local signing identity (so macOS preserves TCC permissions across rebuilds);
-# fall back to ad-hoc signing + stale TCC cleanup when no local certificate exists.
+# Prefer a stable local signing identity so macOS TCC preserves Accessibility & Screen Recording
+# permissions across rebuilds and auto-updates!
+# If no signing identity exists yet, automatically create a persistent 10-year local self-signed
+# Code Signing certificate ("Mac Remote MCP Local Signer") in the user's login keychain.
 SIGN_IDENTITY="${MAC_REMOTE_MCP_SIGN_IDENTITY:-}"
+DEFAULT_LOCAL_CERT="Mac Remote MCP Local Signer"
+
+find_existing_identity() {
+  security find-identity -v -p codesigning 2>/dev/null \
+    | awk -F'"' '/Mac Remote MCP Local Signer|Mac Remote MCP Local Dev|Apple Development|Developer ID Application/{print $2; exit}' \
+    || true
+}
+
 if [ -z "$SIGN_IDENTITY" ]; then
-  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Mac Remote MCP Local Dev|Apple Development|Developer ID Application/{print $2; exit}' || true)"
+  SIGN_IDENTITY="$(find_existing_identity)"
 fi
 
+if [ -z "$SIGN_IDENTITY" ] && command -v openssl >/dev/null 2>&1; then
+  if security find-certificate -c "$DEFAULT_LOCAL_CERT" "${HOME}/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
+    SIGN_IDENTITY="$DEFAULT_LOCAL_CERT"
+  else
+    echo "▸ 首次构建：正在本机钥匙串创建固定自签代码签名证书 (${DEFAULT_LOCAL_CERT})，以后更新不再丢权限..."
+    CERT_TMP="$(mktemp -d)"
+    cat > "${CERT_TMP}/ext.cnf" <<'CNF'
+[req]
+distinguished_name = req_distinguished_name
+x509_extensions = v3_codesign
+prompt = no
+[req_distinguished_name]
+CN = Mac Remote MCP Local Signer
+[v3_codesign]
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+basicConstraints = critical, CA:false
+CNF
+    if openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+      -keyout "${CERT_TMP}/key.pem" -out "${CERT_TMP}/cert.pem" \
+      -config "${CERT_TMP}/ext.cnf" >/dev/null 2>&1 && \
+      openssl pkcs12 -export -legacy -out "${CERT_TMP}/cert.p12" \
+      -inkey "${CERT_TMP}/key.pem" -in "${CERT_TMP}/cert.pem" \
+      -passout pass:macremotemcp >/dev/null 2>&1; then
+      if security import "${CERT_TMP}/cert.p12" \
+        -k "${HOME}/Library/Keychains/login.keychain-db" \
+        -P macremotemcp \
+        -T /usr/bin/codesign \
+        -A >/dev/null 2>&1; then
+        SIGN_IDENTITY="$DEFAULT_LOCAL_CERT"
+      fi
+    fi
+    rm -rf "$CERT_TMP"
+  fi
+fi
+
+SIGNED_STABLY="false"
 if [ -n "$SIGN_IDENTITY" ]; then
-  echo "▸ 使用稳定签名证书: ${SIGN_IDENTITY}（更新不丢系统权限）"
-  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE" >/dev/null 2>&1 || true
-else
+  if codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.mac-remote-mcp.app" "$APP_BUNDLE" >/dev/null 2>&1; then
+    echo "▸ 已使用固定证书签名: ${SIGN_IDENTITY}（后续更新保留系统权限）"
+    SIGNED_STABLY="true"
+  fi
+fi
+
+if [ "$SIGNED_STABLY" != "true" ]; then
+  echo "▸ 回退为临时签名 (ad-hoc)"
   codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
-  # Clear stale TCC entries from previous ad-hoc builds so System Settings never holds an outdated CDHash
   tccutil reset Accessibility com.mac-remote-mcp.app >/dev/null 2>&1 || true
   tccutil reset ScreenCapture com.mac-remote-mcp.app >/dev/null 2>&1 || true
 fi

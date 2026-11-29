@@ -1,9 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { loadPolicy } from "../config.js";
+
+const execFileAsync = promisify(execFile);
 import {
   isPathInAllowedRoots,
   isSensitivePath,
@@ -448,6 +453,106 @@ export function registerFilesystemTools(server: McpServer): void {
             fs.rmSync(src, { recursive: true, force: false });
           }
           return textResult(`Moved to Trash: ${src} -> ${trashTarget}`);
+        }
+      );
+    }
+  );
+
+  server.registerTool(
+    "read_image",
+    {
+      title: "Read Local Image",
+      description:
+        "Read a local image file (PNG/JPG/JPEG/WebP/HEIC/TIFF/BMP/GIF) from the user's Mac so the model can visually inspect renders, charts, or screenshots directly without taking a full-screen screenshot; optionally opens the image in macOS Preview for the user (读取并查看本机图片，支持可选在本机预览打开).",
+      inputSchema: {
+        path: z.string().describe("Image file path on local Mac (supports ~)"),
+        maxWidth: z.number().int().min(200).max(2560).optional().default(1280).describe("Maximum pixel width/height"),
+        openInPreview: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Also open the image in macOS Preview on screen so the user can view it immediately"),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ path: inputPath, maxWidth, openInPreview }, extra) => {
+      const policy = loadPolicy();
+      const target = resolveSafePath(inputPath);
+      const blocked = policy.protectSensitivePaths && isSensitivePath(target);
+      const tier: RiskTier = blocked ? "blocked" : "read";
+
+      return runAuthorizedTool(
+        {
+          tool: "read_image",
+          summary: `Read local image ${target}${openInPreview ? " (open in Preview)" : ""}`,
+          tier,
+          blockReason: blocked ? `Access to protected sensitive path is blocked: ${target}` : undefined,
+          context: { clientId: extra.authInfo?.clientId },
+        },
+        async () => {
+          if (!fs.existsSync(target)) {
+            return textResult(`Image file not found: ${target}`, true);
+          }
+          const stat = fs.statSync(target);
+          if (!stat.isFile()) {
+            return textResult(`Path is not a file: ${target}`, true);
+          }
+
+          const tmpFile = path.join(
+            os.tmpdir(),
+            `mac-remote-mcp-img-${crypto.randomBytes(6).toString("hex")}.jpg`
+          );
+          try {
+            await execFileAsync(
+              "/usr/bin/sips",
+              ["-s", "format", "jpeg", "-s", "formatOptions", "80", "-Z", String(maxWidth), target, "--out", tmpFile],
+              { timeout: 15000 }
+            );
+            if (!fs.existsSync(tmpFile) || fs.statSync(tmpFile).size === 0) {
+              return textResult(`Failed to decode/convert image file: ${target}`, true);
+            }
+
+            const { stdout: sipsInfo } = await execFileAsync(
+              "/usr/bin/sips",
+              ["-g", "pixelWidth", "-g", "pixelHeight", tmpFile],
+              { timeout: 5000 }
+            );
+            const wMatch = sipsInfo.match(/pixelWidth:\s*(\d+)/);
+            const hMatch = sipsInfo.match(/pixelHeight:\s*(\d+)/);
+            const imageWidth = wMatch ? Number(wMatch[1]) : 0;
+            const imageHeight = hMatch ? Number(hMatch[1]) : 0;
+
+            let openedInPreview = false;
+            if (openInPreview) {
+              try {
+                await execFileAsync("/usr/bin/open", ["-a", "Preview", target], { timeout: 5000 });
+                openedInPreview = true;
+              } catch {
+                openedInPreview = false;
+              }
+            }
+
+            const base64 = fs.readFileSync(tmpFile).toString("base64");
+            const meta = {
+              path: target,
+              originalBytes: stat.size,
+              imageWidth,
+              imageHeight,
+              openedInPreview,
+            };
+            return {
+              content: [
+                { type: "image", data: base64, mimeType: "image/jpeg" },
+                { type: "text", text: JSON.stringify(meta, null, 2) },
+              ],
+            };
+          } finally {
+            try {
+              if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+            } catch {
+              // ignore cleanup errors
+            }
+          }
         }
       );
     }

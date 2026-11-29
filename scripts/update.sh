@@ -96,4 +96,13 @@ if [[ "$RELAUNCH" == "true" ]]; then
   open "/Applications/Mac Remote MCP.app"
 fi
 
-echo "✓ 更新完成！当前版本：$(node -p 'require("./package.json").version' 2>/dev/null || echo 'latest')"
+# Record the latest GitHub Release tag so even if a Release tag was bumped without updating package.json,
+# the app recognizes the update as installed and won't prompt repeatedly for the same release.
+REMOTE_TAG="$(curl -sI --max-time 8 "https://github.com/${REPO}/releases/latest" 2>/dev/null \
+  | awk -F'/releases/tag/' 'tolower($0) ~ /^location:/ {gsub(/\r/,"",$2); print $2; exit}' \
+  | sed 's/^[vV]//' || true)"
+PKG_VER="$(node -p 'require("./package.json").version' 2>/dev/null || echo '1.0.0')"
+INSTALLED_VER="${REMOTE_TAG:-$PKG_VER}"
+printf '%s\n' "$INSTALLED_VER" > "${DATA_DIR}/installed-version.txt"
+
+echo "✓ 更新完成！当前版本：${INSTALLED_VER}"

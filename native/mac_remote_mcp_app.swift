@@ -941,11 +941,13 @@ final class MCPStore: ObservableObject {
         let root = (Bundle.main.object(forInfoDictionaryKey: "MacRemoteMCPProjectRoot") as? String)
             ?? (NSHomeDirectory() + "/Documents/flow/mac-remote-mcp")
         let pkgPath = root + "/package.json"
+        var bestVer = "1.0.0"
+        var repo = "CovD831/mac-remote-mcp"
+
         if let data = try? Data(contentsOf: URL(fileURLWithPath: pkgPath)),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let ver = ((json["version"] as? String) ?? "1.0.0")
+            bestVer = ((json["version"] as? String) ?? "1.0.0")
                 .replacingOccurrences(of: "^v", with: "", options: [.regularExpression, .caseInsensitive])
-            var repo = "CovD831/mac-remote-mcp"
             if let r = json["repository"] as? String, !r.isEmpty {
                 repo = r
             } else if let rObj = json["repository"] as? [String: Any], let u = rObj["url"] as? String, !u.isEmpty {
@@ -955,9 +957,19 @@ final class MCPStore: ObservableObject {
                 .replacingOccurrences(of: "^https?://github\\.com/", with: "", options: [.regularExpression, .caseInsensitive])
                 .replacingOccurrences(of: "\\.git$", with: "", options: [.regularExpression, .caseInsensitive])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            return (repo.isEmpty ? "CovD831/mac-remote-mcp" : repo, ver)
         }
-        return ("CovD831/mac-remote-mcp", "1.0.0")
+
+        // Also check data/installed-version.txt written by scripts/update.sh (covers GitHub Releases where package.json wasn't bumped)
+        let installedVerPath = root + "/data/installed-version.txt"
+        if let raw = try? String(contentsOfFile: installedVerPath, encoding: .utf8) {
+            let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "^v", with: "", options: [.regularExpression, .caseInsensitive])
+            if !v.isEmpty && compareSemver(v, bestVer) > 0 {
+                bestVer = v
+            }
+        }
+
+        return (repo.isEmpty ? "CovD831/mac-remote-mcp" : repo, bestVer)
     }
 
     /// Checks GitHub directly via native URLSession (automatically respects macOS System Proxy and avoids GitHub API 403 rate limits).
@@ -1044,15 +1056,21 @@ final class MCPStore: ObservableObject {
     func applyUpdate() {
         guard !applyingUpdate else { return }
         applyingUpdate = true
-        showToast("正在后台拉取最新代码并重建，完成后自动重启...")
+        let targetVer = latestVersion
+        showToast("正在后台拉取最新代码并重建，完成后自动生效...")
         postJSON("/api/update/apply", body: [:]) { ok, json in
             if !ok {
                 self.applyingUpdate = false
                 self.showToast((json["error"] as? String) ?? "启动更新失败")
             } else {
-                // Re-enable button after 45s in case relaunch was skipped
-                DispatchQueue.main.asyncAfter(deadline: .now() + 45.0) { [weak self] in
-                    self?.applyingUpdate = false
+                // If only backend changed (app not relaunched), re-check version after update finishes
+                DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
+                    guard let self else { return }
+                    self.applyingUpdate = false
+                    self.checkForUpdates(silent: true)
+                    if !targetVer.isEmpty && !self.hasUpdate {
+                        self.showToast("已更新至 v\(targetVer)")
+                    }
                 }
             }
         }
