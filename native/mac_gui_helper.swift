@@ -2,6 +2,7 @@ import Cocoa
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import Vision
 
 // MARK: - JSON Output Helpers
 
@@ -444,11 +445,195 @@ func cmdHotkey(args: [String]) {
     printJSON(["ok": true, "action": "hotkey", "combo": combo])
 }
 
+// MARK: - Image Clipboard & Vision Analysis
+
+func cmdCopyImage(args: [String]) {
+    guard let path = args.first, !path.isEmpty else {
+        fail("Usage: copy-image <imagePath>")
+    }
+    guard let img = NSImage(contentsOfFile: path) else {
+        fail("Failed to load image at \(path)")
+    }
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    var wrote = false
+    if let tiff = img.tiffRepresentation {
+        if let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            pb.setData(png, forType: .png)
+            wrote = true
+        }
+        pb.setData(tiff, forType: .tiff)
+        wrote = true
+    }
+    if !wrote {
+        wrote = pb.writeObjects([img])
+    }
+    if !wrote {
+        fail("Failed to write image to system clipboard.")
+    }
+    printJSON(["ok": true, "action": "copy-image", "path": path])
+}
+
+func cmdAnalyzeImage(args: [String]) {
+    guard let path = args.first, !path.isEmpty else {
+        fail("Usage: analyze-image <imagePath>")
+    }
+    let url = URL(fileURLWithPath: path)
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+        fail("Failed to decode image at \(path)")
+    }
+
+    // 1. Fast pixel sampling (96x96) for brightness, blank detection, dominant colors, and subject bbox
+    let sampleW = 96
+    let sampleH = 96
+    var pixels = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    if let ctx = CGContext(
+        data: &pixels,
+        width: sampleW,
+        height: sampleH,
+        bitsPerComponent: 8,
+        bytesPerRow: sampleW * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) {
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+    }
+
+    let total = sampleW * sampleH
+    var sumLum: Double = 0
+    var sumLumSq: Double = 0
+    var darkCount = 0
+    var brightCount = 0
+    var colorBuckets: [Int: Int] = [:]
+
+    // Estimate background color from the 4 corners
+    let corners = [0, sampleW - 1, (sampleH - 1) * sampleW, sampleH * sampleW - 1]
+    var bgR = 0, bgG = 0, bgB = 0
+    for c in corners {
+        bgR += Int(pixels[c * 4])
+        bgG += Int(pixels[c * 4 + 1])
+        bgB += Int(pixels[c * 4 + 2])
+    }
+    bgR /= 4; bgG /= 4; bgB /= 4
+
+    var minX = sampleW, minY = sampleH, maxX = -1, maxY = -1
+    var fgCount = 0
+
+    for y in 0..<sampleH {
+        for x in 0..<sampleW {
+            let idx = (y * sampleW + x) * 4
+            let r = Int(pixels[idx])
+            let g = Int(pixels[idx + 1])
+            let b = Int(pixels[idx + 2])
+            let lum = 0.299 * Double(r) + 0.587 * Double(g) + 0.114 * Double(b)
+            sumLum += lum
+            sumLumSq += lum * lum
+            if lum < 24 { darkCount += 1 }
+            if lum > 235 { brightCount += 1 }
+
+            let qr = (r >> 5) & 7
+            let qg = (g >> 5) & 7
+            let qb = (b >> 5) & 7
+            let key = (qr << 6) | (qg << 3) | qb
+            colorBuckets[key, default: 0] += 1
+
+            let dist = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
+            if dist > 45 {
+                fgCount += 1
+                if x < minX { minX = x }
+                if y < minY { minY = y }
+                if x > maxX { maxX = x }
+                if y > maxY { maxY = y }
+            }
+        }
+    }
+
+    let meanLum = sumLum / Double(total)
+    let variance = max(0, (sumLumSq / Double(total)) - (meanLum * meanLum))
+    let stdLum = sqrt(variance)
+    let darkRatio = Double(darkCount) / Double(total)
+    let brightRatio = Double(brightCount) / Double(total)
+    let isNearlyBlank = stdLum < 6.0 || darkRatio > 0.96 || brightRatio > 0.96
+
+    let topColors = colorBuckets.sorted { $0.value > $1.value }.prefix(4).map { entry -> String in
+        let qr = ((entry.key >> 6) & 7) * 36
+        let qg = ((entry.key >> 3) & 7) * 36
+        let qb = (entry.key & 7) * 36
+        return String(format: "#%02X%02X%02X", min(255, qr), min(255, qg), min(255, qb))
+    }
+
+    var fgBBox: [String: Int]? = nil
+    if maxX >= minX && maxY >= minY {
+        fgBBox = [
+            "x": Int(Double(minX) / Double(sampleW) * 1000.0),
+            "y": Int(Double(minY) / Double(sampleH) * 1000.0),
+            "width": Int(Double(maxX - minX + 1) / Double(sampleW) * 1000.0),
+            "height": Int(Double(maxY - minY + 1) / Double(sampleH) * 1000.0),
+        ]
+    }
+
+    // 2. Native Apple Vision OCR (Simplified/Traditional Chinese + English)
+    var ocrBlocks: [[String: Any]] = []
+    var ocrLines: [String] = []
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.usesLanguageCorrection = true
+    request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
+    if (try? handler.perform([request])) != nil, let obs = request.results {
+        for item in obs.prefix(80) {
+            guard let top = item.topCandidates(1).first else { continue }
+            let txt = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if txt.isEmpty { continue }
+            let box = item.boundingBox
+            let x = Int((box.origin.x * 1000.0).rounded())
+            let y = Int(((1.0 - box.origin.y - box.size.height) * 1000.0).rounded())
+            let w = Int((box.size.width * 1000.0).rounded())
+            let h = Int((box.size.height * 1000.0).rounded())
+            ocrLines.append(txt)
+            ocrBlocks.append([
+                "text": txt,
+                "x": max(0, min(1000, x)),
+                "y": max(0, min(1000, y)),
+                "width": max(0, min(1000, w)),
+                "height": max(0, min(1000, h)),
+            ])
+        }
+    }
+
+    var stats: [String: Any] = [
+        "pixelWidth": cgImg.width,
+        "pixelHeight": cgImg.height,
+        "meanBrightness": Int(meanLum.rounded()),
+        "contrastStd": Int(stdLum.rounded()),
+        "darkRatio": Double(Int(darkRatio * 1000)) / 1000.0,
+        "brightRatio": Double(Int(brightRatio * 1000)) / 1000.0,
+        "foregroundRatio": Double(Int(Double(fgCount) / Double(total) * 1000)) / 1000.0,
+        "isNearlyBlank": isNearlyBlank,
+        "dominantColors": topColors,
+    ]
+    if let bbox = fgBBox {
+        stats["foregroundBBox_1000"] = bbox
+    }
+
+    printJSON([
+        "ok": true,
+        "visualStats": stats,
+        "ocrLineCount": ocrLines.count,
+        "ocrText": ocrLines.joined(separator: "\n"),
+        "ocrBlocks_1000": ocrBlocks,
+    ])
+}
+
 // MARK: - Main Dispatch
 
 let cliArgs = Array(CommandLine.arguments.dropFirst())
 guard let subcommand = cliArgs.first else {
-    fail("Usage: mac-gui-helper <check-permissions|screen-info|windows|ui-tree|click|move|scroll|type|hotkey> ...")
+    fail("Usage: mac-gui-helper <check-permissions|screen-info|windows|ui-tree|click|move|scroll|type|hotkey|copy-image|analyze-image> ...")
 }
 
 let rest = Array(cliArgs.dropFirst())
@@ -471,6 +656,10 @@ case "type":
     cmdType(args: rest)
 case "hotkey":
     cmdHotkey(args: rest)
+case "copy-image":
+    cmdCopyImage(args: rest)
+case "analyze-image":
+    cmdAnalyzeImage(args: rest)
 default:
     fail("Unknown subcommand: \(subcommand)")
 }

@@ -22,7 +22,8 @@ export function createMcpServer(): McpServer {
         "Connected live bridge to the user's local macOS computer (本机 Mac 远程控制与本地文件桥接). " +
         "Whenever the user asks to inspect, edit, build, or run local files, code, projects, shell/terminal commands, screenshots, macOS apps, windows, clipboard, or GUI actions on their Mac, " +
         "use these tools directly instead of assuming local access is unavailable. " +
-        "To visually inspect a local image/render/chart file without disturbing the screen, call read_image directly (pass openInPreview=true if the user also wants it opened on their Mac). " +
+        "Note on visual inspection: read_image and take_screenshot return native Apple Vision OCR text + normalized coordinates + visual quality stats (brightness, blank check, dominant colors, subject bbox) directly in JSON; " +
+        "when pixel-level visual inspection in chat is needed, pass copyToClipboard=true (and optionally openInPreview=true) so the user can simply press Cmd+V in chat. " +
         "Call get_policy_status or system_info anytime to verify live connectivity and active permissions.",
     }
   );

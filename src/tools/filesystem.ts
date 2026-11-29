@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { loadPolicy } from "../config.js";
+import { runHelper } from "./macos.js";
 
 const execFileAsync = promisify(execFile);
 import {
@@ -463,7 +464,7 @@ export function registerFilesystemTools(server: McpServer): void {
     {
       title: "Read Local Image",
       description:
-        "Read a local image file (PNG/JPG/JPEG/WebP/HEIC/TIFF/BMP/GIF) from the user's Mac so the model can visually inspect renders, charts, or screenshots directly without taking a full-screen screenshot; optionally opens the image in macOS Preview for the user (读取并查看本机图片，支持可选在本机预览打开).",
+        "Read a local image file (PNG/JPG/JPEG/WebP/HEIC/TIFF/BMP/GIF) from the user's Mac, returning native macOS Vision OCR text + coordinates + visual quality stats (brightness, blank check, dominant colors, subject bbox), plus optional one-click copyToClipboard (so the user only needs Cmd+V in chat) and openInPreview (读取并解析本机图片，返回中文/英文OCR与画面质检，支持一键写入剪贴板供直接Cmd+V粘贴或弹预览打开).",
       inputSchema: {
         path: z.string().describe("Image file path on local Mac (supports ~)"),
         maxWidth: z.number().int().min(200).max(2560).optional().default(1280).describe("Maximum pixel width/height"),
@@ -472,10 +473,20 @@ export function registerFilesystemTools(server: McpServer): void {
           .optional()
           .default(false)
           .describe("Also open the image in macOS Preview on screen so the user can view it immediately"),
+        copyToClipboard: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Copy the image directly to macOS clipboard so the user can press Cmd+V directly in Gemini chat"),
+        analyze: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Run native Apple Vision OCR (zh/en) and visual quality analysis (default true)"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    async ({ path: inputPath, maxWidth, openInPreview }, extra) => {
+    async ({ path: inputPath, maxWidth, openInPreview, copyToClipboard, analyze }, extra) => {
       const policy = loadPolicy();
       const target = resolveSafePath(inputPath);
       const blocked = policy.protectSensitivePaths && isSensitivePath(target);
@@ -484,7 +495,7 @@ export function registerFilesystemTools(server: McpServer): void {
       return runAuthorizedTool(
         {
           tool: "read_image",
-          summary: `Read local image ${target}${openInPreview ? " (open in Preview)" : ""}`,
+          summary: `Read local image ${target}${copyToClipboard ? " (copy to clipboard)" : ""}${openInPreview ? " (open in Preview)" : ""}`,
           tier,
           blockReason: blocked ? `Access to protected sensitive path is blocked: ${target}` : undefined,
           context: { clientId: extra.authInfo?.clientId },
@@ -522,6 +533,12 @@ export function registerFilesystemTools(server: McpServer): void {
             const imageWidth = wMatch ? Number(wMatch[1]) : 0;
             const imageHeight = hMatch ? Number(hMatch[1]) : 0;
 
+            let copiedToClipboard = false;
+            if (copyToClipboard) {
+              const res = await runHelper(["copy-image", target], 10000).catch(() => null);
+              copiedToClipboard = Boolean(res?.ok);
+            }
+
             let openedInPreview = false;
             if (openInPreview) {
               try {
@@ -532,13 +549,28 @@ export function registerFilesystemTools(server: McpServer): void {
               }
             }
 
+            let analysis: Record<string, unknown> | null = null;
+            if (analyze) {
+              const res = await runHelper(["analyze-image", tmpFile], 15000).catch(() => null);
+              if (res?.ok) {
+                analysis = {
+                  visualStats: res.visualStats,
+                  ocrLineCount: res.ocrLineCount,
+                  ocrText: res.ocrText,
+                  ocrBlocks_1000: res.ocrBlocks_1000,
+                };
+              }
+            }
+
             const base64 = fs.readFileSync(tmpFile).toString("base64");
-            const meta = {
+            const meta: Record<string, unknown> = {
               path: target,
               originalBytes: stat.size,
               imageWidth,
               imageHeight,
+              copiedToClipboard,
               openedInPreview,
+              ...(analysis ? { analysis } : {}),
             };
             return {
               content: [

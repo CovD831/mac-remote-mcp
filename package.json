@@ -1,12 +1,12 @@
 {
   "name": "mac-remote-mcp",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "repository": "CovD831/mac-remote-mcp",
   "description": "Remote macOS control MCP server with Streamable HTTP, OAuth 2.1 DCR, and Antigravity-style approval modes for Gemini Web/Mobile",
   "private": true,
   "type": "module",
   "scripts": {
-    "build:native": "mkdir -p bin && swiftc -O native/mac_gui_helper.swift -o bin/mac-gui-helper -framework Cocoa -framework ApplicationServices",
+    "build:native": "mkdir -p bin && swiftc -O native/mac_gui_helper.swift -o bin/mac-gui-helper -framework Cocoa -framework ApplicationServices -framework Vision",
     "build:app": "bash scripts/build-app.sh",
     "build:ts": "tsc --noEmit && tsc",
     "build": "npm run build:native && npm run build:ts",

@@ -17,7 +17,7 @@ export function registerGuiTools(server: McpServer): void {
     {
       title: "Take Screenshot",
       description:
-        "Capture the local macOS display or a region as a compressed JPEG image plus logical screen dimensions (截取本机 Mac 屏幕画面).",
+        "Capture the local macOS display or a region, returning native Apple Vision OCR text + coordinates + visual stats in JSON, plus optional copyToClipboard (for instant Cmd+V into chat) (截取本机 Mac 屏幕画面并自动识别中英文OCR文字与坐标，支持一键写入剪贴板).",
       inputSchema: {
         region: z
           .object({
@@ -29,10 +29,20 @@ export function registerGuiTools(server: McpServer): void {
           .optional()
           .describe("Optional logical capture rectangle"),
         maxWidth: z.number().int().min(400).max(2560).optional().default(1280),
+        copyToClipboard: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Copy the screenshot directly to macOS clipboard so the user can press Cmd+V in chat"),
+        analyze: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Run native Apple Vision OCR (zh/en) and visual stats on the screenshot (default true)"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    async ({ region, maxWidth }, extra) => {
+    async ({ region, maxWidth, copyToClipboard, analyze }, extra) => {
       return runAuthorizedTool(
         {
           tool: "take_screenshot",
@@ -83,15 +93,36 @@ export function registerGuiTools(server: McpServer): void {
               logicalHeight: imageHeight,
             }));
 
+            let copiedToClipboard = false;
+            if (copyToClipboard) {
+              const res = await runHelper(["copy-image", tmpFile], 10000).catch(() => null);
+              copiedToClipboard = Boolean(res?.ok);
+            }
+
+            let analysis: Record<string, unknown> | null = null;
+            if (analyze) {
+              const res = await runHelper(["analyze-image", tmpFile], 15000).catch(() => null);
+              if (res?.ok) {
+                analysis = {
+                  visualStats: res.visualStats,
+                  ocrLineCount: res.ocrLineCount,
+                  ocrText: res.ocrText,
+                  ocrBlocks_1000: res.ocrBlocks_1000,
+                };
+              }
+            }
+
             const base64 = fs.readFileSync(tmpFile).toString("base64");
-            const meta = {
+            const meta: Record<string, unknown> = {
               logicalWidth: screenInfo.logicalWidth,
               logicalHeight: screenInfo.logicalHeight,
               imageWidth,
               imageHeight,
               region: region || null,
+              copiedToClipboard,
               coordinateNote:
                 "Use logicalWidth x logicalHeight with coordinateSpace='logical', OR pass 0..1000 normalized coordinates with coordinateSpace='normalized_1000' in gui_action.",
+              ...(analysis ? { analysis } : {}),
             };
 
             return {
