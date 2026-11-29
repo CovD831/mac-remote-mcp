@@ -4001,9 +4001,9 @@ func renderDemoScreenshots(to outDir: String) {
     demo.dialogTimeoutSeconds = 60
     demo.clientCount = 1
     demo.activeTokens = 1
-    demo.ownerPassphrase = "demo-passphrase-9a8b7c"
+    demo.ownerPassphrase = "demo-passphrase"
     demo.staticClientId = "gemini-static-demo"
-    demo.staticClientSecret = "demo-secret-token"
+    demo.staticClientSecret = "demo-only"
     demo.tunnelProvider = "ngrok"
     demo.tunnelDomain = "your-mac.ngrok-free.app"
     demo.mcpUrl = "https://your-mac.ngrok-free.app/mcp"
@@ -4027,7 +4027,7 @@ func renderDemoScreenshots(to outDir: String) {
     freshDemo.hasNgrok = true
     freshDemo.hasCloudflared = true
     freshDemo.hasTailscale = true
-    freshDemo.ownerPassphrase = "demo-passphrase-9a8b7c"
+    freshDemo.ownerPassphrase = "demo-passphrase"
 
     func captureRealWindow<V: View>(_ root: V, size: CGSize, filename: String, titled: Bool) {
         let sizedRoot = root
