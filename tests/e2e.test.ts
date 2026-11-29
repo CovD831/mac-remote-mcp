@@ -645,7 +645,7 @@ describe("mac-remote-mcp E2E", () => {
     const badEmailRes = await fetch(`${adminBase}/api/queue/notify-save-and-test`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ gmailUser: "not-an-email", gmailAppPassword: "abcd efgh ijkl mnop" }),
+      body: JSON.stringify({ gmailUser: "not-an-email", gmailAppPassword: "fake test password 0000" }),
     });
     assert.equal(badEmailRes.status, 400);
 
@@ -656,7 +656,7 @@ describe("mac-remote-mcp E2E", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         gmailUser: "  collab.user@gmail.com  ",
-        gmailAppPassword: "abcd efgh ijkl mnop",
+        gmailAppPassword: "fake test password 0000",
       }),
     });
     assert.equal(saveTestRes.status, 200);
