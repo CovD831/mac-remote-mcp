@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import express, { Express, NextFunction, Request, Response } from "express";
 import {
@@ -503,6 +503,184 @@ ${progArgsXml}
   app.get("/api/audit", (req: Request, res: Response) => {
     const limit = Math.max(1, Math.min(500, Number(req.query.limit || 100)));
     res.json({ entries: readAudit(limit) });
+  });
+
+  function readLocalPkgInfo(): { version: string; repo: string } {
+    try {
+      const pkg = JSON.parse(
+        fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8")
+      ) as { version?: string; repository?: string | { url?: string } };
+      const rawRepo =
+        process.env.MAC_REMOTE_MCP_REPO ||
+        (typeof pkg.repository === "string"
+          ? pkg.repository
+          : pkg.repository?.url || "CovD831/mac-remote-mcp");
+      const repo = rawRepo
+        .replace(/^https?:\/\/github\.com\//i, "")
+        .replace(/\.git$/i, "")
+        .trim();
+      return {
+        version: (pkg.version || "1.0.0").replace(/^v/i, ""),
+        repo: repo || "CovD831/mac-remote-mcp",
+      };
+    } catch {
+      return { version: "1.0.0", repo: process.env.MAC_REMOTE_MCP_REPO || "CovD831/mac-remote-mcp" };
+    }
+  }
+
+  function compareSemver(a: string, b: string): number {
+    const pa = a.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    const pb = b.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const diff = (pa[i] || 0) - (pb[i] || 0);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  }
+
+  app.get("/api/update/check", async (_req: Request, res: Response) => {
+    const { version: currentVersion, repo } = readLocalPkgInfo();
+    let currentCommit = "";
+    try {
+      const { stdout } = await execFileAsync("git", ["rev-parse", "--short", "HEAD"], {
+        cwd: PROJECT_ROOT,
+        timeout: 3000,
+      });
+      currentCommit = stdout.trim();
+    } catch {
+      // Not a git repo (zip install)
+    }
+
+    const headers = {
+      "User-Agent": "mac-remote-mcp-updater",
+      Accept: "application/vnd.github+json",
+    };
+
+    try {
+      // 1. Check latest GitHub Release first
+      const relResp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+        headers,
+        signal: AbortSignal.timeout(6000),
+      });
+      if (relResp.ok) {
+        const rel = (await relResp.json()) as {
+          tag_name?: string;
+          name?: string;
+          body?: string;
+          html_url?: string;
+        };
+        const latestVersion = (rel.tag_name || "").replace(/^v/i, "") || currentVersion;
+        const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+        res.json({
+          ok: true,
+          repo,
+          source: "release",
+          currentVersion,
+          latestVersion,
+          currentCommit,
+          latestCommit: "",
+          hasUpdate,
+          releaseNotes: (rel.body || rel.name || "").slice(0, 400),
+          releaseUrl: rel.html_url || `https://github.com/${repo}/releases`,
+        });
+        return;
+      }
+
+      // 2. Fall back to main branch latest commit + remote package.json
+      const [commitResp, pkgResp] = await Promise.all([
+        fetch(`https://api.github.com/repos/${repo}/commits/main`, {
+          headers,
+          signal: AbortSignal.timeout(6000),
+        }),
+        fetch(`https://raw.githubusercontent.com/${repo}/main/package.json`, {
+          headers: { "User-Agent": "mac-remote-mcp-updater" },
+          signal: AbortSignal.timeout(6000),
+        }).catch(() => null),
+      ]);
+
+      if (!commitResp.ok) {
+        res.json({
+          ok: false,
+          repo,
+          currentVersion,
+          error: `无法访问 GitHub 仓库 ${repo}（HTTP ${commitResp.status}）`,
+        });
+        return;
+      }
+
+      const commitData = (await commitResp.json()) as {
+        sha?: string;
+        html_url?: string;
+        commit?: { message?: string };
+      };
+      const latestCommit = (commitData.sha || "").slice(0, 7);
+      let latestVersion = currentVersion;
+      if (pkgResp && pkgResp.ok) {
+        try {
+          const remotePkg = (await pkgResp.json()) as { version?: string };
+          if (remotePkg.version) latestVersion = remotePkg.version.replace(/^v/i, "");
+        } catch {
+          // ignore
+        }
+      }
+      const versionNewer = compareSemver(latestVersion, currentVersion) > 0;
+      const commitNewer = Boolean(currentCommit && latestCommit && currentCommit !== latestCommit);
+      const hasUpdate = versionNewer || commitNewer;
+      const firstLine = (commitData.commit?.message || "").split("\n")[0].slice(0, 140);
+
+      res.json({
+        ok: true,
+        repo,
+        source: "main",
+        currentVersion,
+        latestVersion,
+        currentCommit,
+        latestCommit,
+        hasUpdate,
+        releaseNotes: firstLine,
+        releaseUrl: commitData.html_url || `https://github.com/${repo}`,
+      });
+    } catch (err) {
+      res.json({
+        ok: false,
+        repo,
+        currentVersion,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post("/api/update/apply", (_req: Request, res: Response) => {
+    const updateScript = path.join(PROJECT_ROOT, "scripts", "update.sh");
+    if (!fs.existsSync(updateScript)) {
+      res.status(500).json({ ok: false, error: "未找到 scripts/update.sh 更新脚本" });
+      return;
+    }
+    const { repo } = readLocalPkgInfo();
+    try {
+      const child = spawn("/bin/bash", [updateScript, "--relaunch"], {
+        cwd: PROJECT_ROOT,
+        detached: true,
+        stdio: "ignore",
+        env: {
+          ...process.env,
+          PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+          MAC_REMOTE_MCP_REPO: repo,
+        },
+      });
+      child.unref();
+      res.json({
+        ok: true,
+        started: true,
+        repo,
+        message: "正在后台拉取最新代码并重建，完成后将自动重启应用与服务",
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   });
 
   app.get("/", (_req: Request, res: Response) => {

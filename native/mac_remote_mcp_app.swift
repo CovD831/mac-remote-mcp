@@ -441,6 +441,14 @@ final class MCPStore: ObservableObject {
     @Published var tunnelTestResult: String? = nil
     @Published var toastMessage: String? = nil
 
+    @Published var currentVersion: String = "1.0.0"
+    @Published var latestVersion: String = ""
+    @Published var hasUpdate: Bool = false
+    @Published var checkingUpdate: Bool = false
+    @Published var applyingUpdate: Bool = false
+    @Published var updateReleaseNotes: String = ""
+    @Published var updateReleaseUrl: String = ""
+
     var onStatusChange: ((Bool, Bool) -> Void)?
 
     private let adminBase = "http://127.0.0.1:3848"
@@ -534,6 +542,9 @@ final class MCPStore: ObservableObject {
     func startPolling() {
         refreshLocalPermissions()
         refresh()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.checkForUpdates(silent: true)
+        }
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.refreshLocalPermissions()
@@ -862,6 +873,65 @@ final class MCPStore: ObservableObject {
     func openURL(_ raw: String) {
         if let u = URL(string: raw) { NSWorkspace.shared.open(u) }
     }
+
+    func checkForUpdates(silent: Bool = false) {
+        guard !checkingUpdate, let url = URL(string: "\(adminBase)/api/update/check") else { return }
+        checkingUpdate = true
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8.0
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.checkingUpdate = false
+                guard err == nil,
+                      let data,
+                      let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    if !silent { self.showToast("检查更新失败，请稍后重试") }
+                    return
+                }
+                if let cur = json["currentVersion"] as? String, !cur.isEmpty {
+                    self.currentVersion = cur
+                }
+                let ok = (json["ok"] as? Bool) ?? false
+                if !ok {
+                    if !silent { self.showToast((json["error"] as? String) ?? "无法连接 GitHub 检查更新") }
+                    return
+                }
+                let latest = (json["latestVersion"] as? String) ?? self.currentVersion
+                let commit = (json["latestCommit"] as? String) ?? ""
+                let hasUp = (json["hasUpdate"] as? Bool) ?? false
+                self.latestVersion = latest.isEmpty ? commit : latest
+                self.hasUpdate = hasUp
+                self.updateReleaseNotes = (json["releaseNotes"] as? String) ?? ""
+                self.updateReleaseUrl = (json["releaseUrl"] as? String) ?? ""
+                if !silent {
+                    if hasUp {
+                        self.showToast("发现新版本 v\(self.latestVersion)，可点击一键更新")
+                    } else {
+                        self.showToast("当前已是最新版本（v\(self.currentVersion)）")
+                    }
+                }
+            }
+        }.resume()
+    }
+
+    func applyUpdate() {
+        guard !applyingUpdate else { return }
+        applyingUpdate = true
+        showToast("正在后台拉取最新代码并重建，完成后自动重启...")
+        postJSON("/api/update/apply", body: [:]) { ok, json in
+            if !ok {
+                self.applyingUpdate = false
+                self.showToast((json["error"] as? String) ?? "启动更新失败")
+            } else {
+                // Re-enable button after 45s in case relaunch was skipped
+                DispatchQueue.main.asyncAfter(deadline: .now() + 45.0) { [weak self] in
+                    self?.applyingUpdate = false
+                }
+            }
+        }
+    }
 }
 
 // MARK: - Top-Right Menu Bar Small Card (Distilled: Status + Mode + 2 Quick Actions + Latest Activity)
@@ -1030,6 +1100,29 @@ struct MenuBarLiquidCardView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                 Spacer()
+                if store.hasUpdate {
+                    Button {
+                        store.applyUpdate()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color.green.opacity(0.9)).frame(width: 5, height: 5)
+                            Text(store.applyingUpdate ? "更新中..." : "更新 v\(store.latestVersion)")
+                        }
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.applyingUpdate)
+                } else {
+                    Button(store.checkingUpdate ? "检查中..." : "检查更新") {
+                        store.checkForUpdates(silent: false)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .disabled(store.checkingUpdate)
+                }
+                Spacer()
                 Button("退出", action: onQuit)
                     .buttonStyle(.plain)
                     .font(.system(size: 11.5))
@@ -1172,6 +1265,40 @@ struct MainAppWindowView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: DS.xl) {
+                        if store.hasUpdate {
+                            FrostedCard(cornerRadius: DS.rCard, padding: DS.md, liquid: true) {
+                                HStack(spacing: DS.md) {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .font(.system(size: 18))
+                                        .foregroundStyle(Color.green.opacity(0.9))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("发现新版本 v\(store.latestVersion)（当前 v\(store.currentVersion)）")
+                                            .font(.system(size: 13, weight: .semibold))
+                                        if !store.updateReleaseNotes.isEmpty {
+                                            Text(store.updateReleaseNotes)
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    if !store.updateReleaseUrl.isEmpty {
+                                        Button("详情 ↗") { store.openURL(store.updateReleaseUrl) }
+                                            .buttonStyle(.plain)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Button {
+                                        store.applyUpdate()
+                                    } label: {
+                                        Text(store.applyingUpdate ? "正在更新..." : "一键更新")
+                                    }
+                                    .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+                                    .disabled(store.applyingUpdate)
+                                }
+                            }
+                        }
+
                         switch selectedTab {
                         case .setup:
                             progressiveSetupView
@@ -1555,6 +1682,28 @@ struct MainAppWindowView: View {
                     }
 
                     HStack {
+                        Button {
+                            if store.hasUpdate {
+                                store.applyUpdate()
+                            } else {
+                                store.checkForUpdates(silent: false)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: store.hasUpdate ? "arrow.down.circle" : "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(
+                                    store.applyingUpdate
+                                        ? "正在后台更新..."
+                                        : (store.checkingUpdate
+                                            ? "正在检查更新..."
+                                            : (store.hasUpdate ? "一键更新至 v\(store.latestVersion)" : "检查更新（v\(store.currentVersion)）"))
+                                )
+                            }
+                        }
+                        .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                        .disabled(store.checkingUpdate || store.applyingUpdate)
+
                         Spacer()
                         Button("完成并收起至右上角状态栏", action: onMinimizeToMenuBar)
                             .buttonStyle(AppleGlassButtonStyle(primary: true, compact: false))
