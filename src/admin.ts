@@ -214,6 +214,15 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
     if (Array.isArray(body.disabledToolGroups)) {
       patch.disabledToolGroups = body.disabledToolGroups.map((v) => String(v).trim()) as ToolGroup[];
     }
+    if (typeof body.tempMediaEnabled === "boolean") {
+      patch.tempMediaEnabled = body.tempMediaEnabled;
+    }
+    if (typeof body.tempMediaTtlSeconds === "number") {
+      patch.tempMediaTtlSeconds = body.tempMediaTtlSeconds;
+    }
+    if (typeof body.tempMediaMaxItems === "number") {
+      patch.tempMediaMaxItems = body.tempMediaMaxItems;
+    }
 
     const updated = updatePolicy(patch);
     res.json({ ok: true, policy: updated });

@@ -13,6 +13,9 @@ struct PolicyState: Codable {
     var blockCatastrophicCommands: Bool
     var dialogTimeoutSeconds: Int
     var disabledToolGroups: [String]?
+    var tempMediaEnabled: Bool?
+    var tempMediaTtlSeconds: Int?
+    var tempMediaMaxItems: Int?
 }
 
 struct OAuthStats: Codable {
@@ -474,6 +477,9 @@ final class MCPStore: ObservableObject {
     @Published var blockCatastrophicCommands: Bool = true
     @Published var dialogTimeoutSeconds: Int = 60
     @Published var disabledToolGroups: [String] = []
+    @Published var tempMediaEnabled: Bool = true
+    @Published var tempMediaTtlSeconds: Int = 180
+    @Published var tempMediaMaxItems: Int = 20
 
     @Published var clientCount: Int = 0
     @Published var activeTokens: Int = 0
@@ -653,6 +659,9 @@ final class MCPStore: ObservableObject {
                 self.blockCatastrophicCommands = decoded.policy.blockCatastrophicCommands
                 self.dialogTimeoutSeconds = decoded.policy.dialogTimeoutSeconds
                 self.disabledToolGroups = decoded.policy.disabledToolGroups ?? []
+                self.tempMediaEnabled = decoded.policy.tempMediaEnabled ?? true
+                self.tempMediaTtlSeconds = decoded.policy.tempMediaTtlSeconds ?? 180
+                self.tempMediaMaxItems = decoded.policy.tempMediaMaxItems ?? 20
 
                 self.clientCount = decoded.oauth.clientCount
                 self.activeTokens = decoded.oauth.activeAccessTokens
@@ -737,13 +746,25 @@ final class MCPStore: ObservableObject {
         }
     }
 
-    func saveGuardrails(roots: [String], sensitive: Bool, catastrophic: Bool, timeout: Int, disabledGroups: [String]) {
+    func saveGuardrails(
+        roots: [String],
+        sensitive: Bool,
+        catastrophic: Bool,
+        timeout: Int,
+        disabledGroups: [String],
+        tempMediaEnabled: Bool,
+        tempMediaTtlSeconds: Int,
+        tempMediaMaxItems: Int
+    ) {
         postJSON("/api/policy", body: [
             "allowedRoots": roots,
             "protectSensitivePaths": sensitive,
             "blockCatastrophicCommands": catastrophic,
             "dialogTimeoutSeconds": timeout,
-            "disabledToolGroups": disabledGroups
+            "disabledToolGroups": disabledGroups,
+            "tempMediaEnabled": tempMediaEnabled,
+            "tempMediaTtlSeconds": tempMediaTtlSeconds,
+            "tempMediaMaxItems": tempMediaMaxItems
         ]) { ok, _ in
             self.showToast(ok ? "安全策略已保存" : "保存失败")
         }
@@ -1316,6 +1337,9 @@ struct MainAppWindowView: View {
     @State private var draftCatastrophic: Bool
     @State private var draftTimeout: Int
     @State private var draftDisabledGroups: Set<String>
+    @State private var draftTempMediaEnabled: Bool
+    @State private var draftTempMediaTtl: Int
+    @State private var draftTempMediaMax: Int
     @State private var syncedPolicyOnce = false
 
     init(
@@ -1333,6 +1357,9 @@ struct MainAppWindowView: View {
         self._draftCatastrophic = State(initialValue: store.blockCatastrophicCommands)
         self._draftTimeout = State(initialValue: store.dialogTimeoutSeconds)
         self._draftDisabledGroups = State(initialValue: Set(store.disabledToolGroups))
+        self._draftTempMediaEnabled = State(initialValue: store.tempMediaEnabled)
+        self._draftTempMediaTtl = State(initialValue: store.tempMediaTtlSeconds)
+        self._draftTempMediaMax = State(initialValue: store.tempMediaMaxItems)
     }
 
     @State private var revealPass = false
@@ -1501,6 +1528,9 @@ struct MainAppWindowView: View {
         draftCatastrophic = store.blockCatastrophicCommands
         draftTimeout = store.dialogTimeoutSeconds
         draftDisabledGroups = Set(store.disabledToolGroups)
+        draftTempMediaEnabled = store.tempMediaEnabled
+        draftTempMediaTtl = store.tempMediaTtlSeconds
+        draftTempMediaMax = store.tempMediaMaxItems
         syncedPolicyOnce = true
     }
 
@@ -1978,6 +2008,25 @@ struct MainAppWindowView: View {
 
                     Divider().opacity(0.2).padding(.vertical, DS.xs)
 
+                    Text("临时看图链接（供网页版 AI 直接看图）").font(.system(size: 13.5, weight: .semibold))
+                    Toggle("为截屏与本机图片生成短期 HTTPS 链接（仅存内存，到期自动销毁）", isOn: $draftTempMediaEnabled)
+                        .toggleStyle(.switch)
+                    if draftTempMediaEnabled {
+                        HStack(spacing: DS.lg) {
+                            HStack(spacing: 6) {
+                                Text("自动销毁：\(draftTempMediaTtl) 秒").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                                Stepper("", value: $draftTempMediaTtl, in: 30...1800, step: 30).labelsHidden()
+                            }
+                            HStack(spacing: 6) {
+                                Text("最大缓存：\(draftTempMediaMax) 张").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                                Stepper("", value: $draftTempMediaMax, in: 5...100, step: 5).labelsHidden()
+                            }
+                            Spacer()
+                        }
+                    }
+
+                    Divider().opacity(0.2).padding(.vertical, DS.xs)
+
                     Toggle("保护敏感凭证目录（~/.ssh、~/.aws、Keychains 等）", isOn: $draftSensitive)
                         .toggleStyle(.switch)
                     Toggle("拦截灾难性破坏命令（rm -rf /、diskutil erase 等）", isOn: $draftCatastrophic)
@@ -1993,7 +2042,10 @@ struct MainAppWindowView: View {
                                 sensitive: draftSensitive,
                                 catastrophic: draftCatastrophic,
                                 timeout: draftTimeout,
-                                disabledGroups: Array(draftDisabledGroups).sorted()
+                                disabledGroups: Array(draftDisabledGroups).sorted(),
+                                tempMediaEnabled: draftTempMediaEnabled,
+                                tempMediaTtlSeconds: draftTempMediaTtl,
+                                tempMediaMaxItems: draftTempMediaMax
                             )
                         }
                         .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))

@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { runAuthorizedTool, textResult } from "../security.js";
+import { storeTempMedia } from "../temp-media.js";
 import { runHelper } from "./macos.js";
 
 const execFileAsync = promisify(execFile);
@@ -112,7 +113,9 @@ export function registerGuiTools(server: McpServer): void {
               }
             }
 
-            const base64 = fs.readFileSync(tmpFile).toString("base64");
+            const jpegBuf = fs.readFileSync(tmpFile);
+            const base64 = jpegBuf.toString("base64");
+            const tempMedia = storeTempMedia(jpegBuf, "image/jpeg");
             const meta: Record<string, unknown> = {
               logicalWidth: screenInfo.logicalWidth,
               logicalHeight: screenInfo.logicalHeight,
@@ -120,6 +123,15 @@ export function registerGuiTools(server: McpServer): void {
               imageHeight,
               region: region || null,
               copiedToClipboard,
+              ...(tempMedia
+                ? {
+                    temporaryImageUrl: tempMedia.url,
+                    temporaryImageExpiresAt: tempMedia.expiresAt,
+                    temporaryImageTtlSeconds: tempMedia.ttlSeconds,
+                    fetchHint:
+                      "To inspect pixels directly in a sandboxed web client, download temporaryImageUrl with curl -sL -H 'ngrok-skip-browser-warning: 1' and view the saved .jpg file.",
+                  }
+                : {}),
               coordinateNote:
                 "Use logicalWidth x logicalHeight with coordinateSpace='logical', OR pass 0..1000 normalized coordinates with coordinateSpace='normalized_1000' in gui_action.",
               ...(analysis ? { analysis } : {}),

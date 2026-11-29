@@ -35,6 +35,9 @@ export interface PolicyConfig {
   blockCatastrophicCommands: boolean;
   dialogTimeoutSeconds: number;
   disabledToolGroups: ToolGroup[];
+  tempMediaEnabled: boolean;
+  tempMediaTtlSeconds: number;
+  tempMediaMaxItems: number;
   updatedAt: string;
 }
 

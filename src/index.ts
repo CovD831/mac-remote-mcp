@@ -6,6 +6,7 @@ import { loadOrInitConfig, loadPolicy, loadTunnelConfig } from "./config.js";
 import { createAdminApp } from "./admin.js";
 import { createMcpServer } from "./mcp-server.js";
 import { AuthenticatedRequest, createOAuthRouter, OAuthStore } from "./oauth.js";
+import { getTempMedia } from "./temp-media.js";
 import { ServerConfig } from "./types.js";
 
 export function createPublicApp(config: ServerConfig, store: OAuthStore): Express {
@@ -33,6 +34,24 @@ export function createPublicApp(config: ServerConfig, store: OAuthStore): Expres
 
   app.get("/health", (_req: Request, res: Response) => {
     res.json({ ok: true, service: "mac-remote-mcp" });
+  });
+
+  app.get("/temp-media/:file", (req: Request, res: Response) => {
+    const file = String(req.params.file || "");
+    const match = file.match(/^([a-f0-9]{32,64})\.(?:jpg|jpeg|png)$/i);
+    if (!match) {
+      res.status(404).send("Not found");
+      return;
+    }
+    const item = getTempMedia(match[1]);
+    if (!item) {
+      res.status(404).send("Expired or not found");
+      return;
+    }
+    res.setHeader("Content-Type", item.mimeType);
+    res.setHeader("Cache-Control", "no-store, private, max-age=0");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.send(item.buffer);
   });
 
   const { router: oauthRouter, requireBearerAuth } = createOAuthRouter(store, config);

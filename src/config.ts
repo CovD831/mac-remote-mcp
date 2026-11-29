@@ -174,6 +174,15 @@ export function loadPolicy(): PolicyConfig {
           ? Math.min(300, Math.round(raw.dialogTimeoutSeconds))
           : 60,
       disabledToolGroups: normalizeToolGroups(raw.disabledToolGroups),
+      tempMediaEnabled: raw.tempMediaEnabled ?? true,
+      tempMediaTtlSeconds:
+        typeof raw.tempMediaTtlSeconds === "number" && Number.isFinite(raw.tempMediaTtlSeconds)
+          ? Math.max(30, Math.min(1800, Math.round(raw.tempMediaTtlSeconds)))
+          : 180,
+      tempMediaMaxItems:
+        typeof raw.tempMediaMaxItems === "number" && Number.isFinite(raw.tempMediaMaxItems)
+          ? Math.max(5, Math.min(100, Math.round(raw.tempMediaMaxItems)))
+          : 20,
       updatedAt: raw.updatedAt || new Date().toISOString(),
     };
   }
@@ -186,6 +195,9 @@ export function loadPolicy(): PolicyConfig {
     blockCatastrophicCommands: true,
     dialogTimeoutSeconds: 60,
     disabledToolGroups: [],
+    tempMediaEnabled: true,
+    tempMediaTtlSeconds: 180,
+    tempMediaMaxItems: 20,
     updatedAt: new Date().toISOString(),
   };
   writeJsonSecure(policyPath, initial);
@@ -223,6 +235,18 @@ export function updatePolicy(patch: Partial<Omit<PolicyConfig, "updatedAt">>): P
       patch.disabledToolGroups !== undefined
         ? normalizeToolGroups(patch.disabledToolGroups)
         : current.disabledToolGroups,
+    tempMediaEnabled:
+      typeof patch.tempMediaEnabled === "boolean"
+        ? patch.tempMediaEnabled
+        : current.tempMediaEnabled,
+    tempMediaTtlSeconds:
+      typeof patch.tempMediaTtlSeconds === "number" && Number.isFinite(patch.tempMediaTtlSeconds)
+        ? Math.max(30, Math.min(1800, Math.round(patch.tempMediaTtlSeconds)))
+        : current.tempMediaTtlSeconds,
+    tempMediaMaxItems:
+      typeof patch.tempMediaMaxItems === "number" && Number.isFinite(patch.tempMediaMaxItems)
+        ? Math.max(5, Math.min(100, Math.round(patch.tempMediaMaxItems)))
+        : current.tempMediaMaxItems,
     updatedAt: new Date().toISOString(),
   };
   writeJsonSecure(getPolicyPath(), updated);

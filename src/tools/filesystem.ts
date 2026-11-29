@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { loadPolicy } from "../config.js";
+import { storeTempMedia } from "../temp-media.js";
 import { runHelper } from "./macos.js";
 
 const execFileAsync = promisify(execFile);
@@ -562,7 +563,9 @@ export function registerFilesystemTools(server: McpServer): void {
               }
             }
 
-            const base64 = fs.readFileSync(tmpFile).toString("base64");
+            const jpegBuf = fs.readFileSync(tmpFile);
+            const base64 = jpegBuf.toString("base64");
+            const tempMedia = storeTempMedia(jpegBuf, "image/jpeg");
             const meta: Record<string, unknown> = {
               path: target,
               originalBytes: stat.size,
@@ -570,6 +573,15 @@ export function registerFilesystemTools(server: McpServer): void {
               imageHeight,
               copiedToClipboard,
               openedInPreview,
+              ...(tempMedia
+                ? {
+                    temporaryImageUrl: tempMedia.url,
+                    temporaryImageExpiresAt: tempMedia.expiresAt,
+                    temporaryImageTtlSeconds: tempMedia.ttlSeconds,
+                    fetchHint:
+                      "To inspect pixels directly in a sandboxed web client, download temporaryImageUrl with curl -sL -H 'ngrok-skip-browser-warning: 1' and view the saved .jpg file.",
+                  }
+                : {}),
               ...(analysis ? { analysis } : {}),
             };
             return {
