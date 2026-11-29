@@ -22,6 +22,19 @@ import {
   removeWorkspaceChatFromAdmin,
   removeWorkspaceFromAdmin,
 } from "./tools/projects.js";
+import { completeQueueTaskLocal, dismissQueueTask, listQueueTasks, submitQueueTask } from "./tools/queue.js";
+import {
+  exportTaskToDriveInbox,
+  getDriveBridgeStatus,
+  saveDriveBridgeConfig,
+  syncDriveOutboxIfNeeded,
+} from "./queue-drive.js";
+import {
+  loadQueueNotifyConfig,
+  notifyQueueTaskSubmitted,
+  saveQueueNotifyConfig,
+  sendGmailTrigger,
+} from "./queue-notify.js";
 import { ApprovalMode, AuditEntry, ServerConfig, ToolGroup } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -212,6 +225,9 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
         ),
         autostartEnabled: fs.existsSync(SERVER_PLIST),
         ngrokAgentRunning: fs.existsSync(NGROK_PLIST),
+        antigravitySkillInstalled: fs.existsSync(
+          path.join(os.homedir(), ".gemini", "antigravity", "skills", "gemini-web-delegate", "SKILL.md")
+        ),
       },
       ports: {
         mcpPort: config.mcpPort,
@@ -219,6 +235,23 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
       },
       permissions,
       projects: listWorkspacesForAdmin(),
+      queue: (() => {
+        const tasks = listQueueTasks(20);
+        const synced = syncDriveOutboxIfNeeded(tasks, (taskId, summary, resultMarkdown) => {
+          completeQueueTaskLocal({ taskId, summary, resultMarkdown, mirrorToDrive: false });
+        });
+        return synced > 0 ? listQueueTasks(20) : tasks;
+      })(),
+      driveBridge: getDriveBridgeStatus(),
+      queueNotify: (() => {
+        const n = loadQueueNotifyConfig();
+        return {
+          enabled: n.enabled,
+          gmailUser: n.gmailUser,
+          hasAppPassword: Boolean(n.gmailAppPassword),
+          subjectTag: n.subjectTag,
+        };
+      })(),
       usage: {
         source: "local_estimate",
         todayTokens,
@@ -560,6 +593,231 @@ ${progArgsXml}
   app.get("/api/audit", (req: Request, res: Response) => {
     const limit = Math.max(1, Math.min(500, Number(req.query.limit || 100)));
     res.json({ entries: readAudit(limit) });
+  });
+
+  app.get("/api/queue", (_req: Request, res: Response) => {
+    const tasks = listQueueTasks(30);
+    const synced = syncDriveOutboxIfNeeded(tasks, (taskId, summary, resultMarkdown) => {
+      completeQueueTaskLocal({ taskId, summary, resultMarkdown, mirrorToDrive: false });
+    });
+    res.json({
+      ok: true,
+      tasks: synced > 0 ? listQueueTasks(30) : tasks,
+      driveBridge: getDriveBridgeStatus(),
+    });
+  });
+
+  app.post("/api/queue/drive-config", (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawMode = typeof body.mode === "string" ? body.mode.trim() : undefined;
+    if (rawMode !== undefined && rawMode !== "tunnel" && rawMode !== "drive" && rawMode !== "hybrid") {
+      res.status(400).json({ ok: false, error: "mode must be 'tunnel', 'drive', or 'hybrid'" });
+      return;
+    }
+    saveDriveBridgeConfig({
+      ...(rawMode ? { mode: rawMode } : {}),
+      ...(typeof body.driveRoot === "string" ? { driveRoot: body.driveRoot } : {}),
+      ...(typeof body.folderName === "string" ? { folderName: body.folderName } : {}),
+    });
+    const status = getDriveBridgeStatus();
+    res.json({ ok: true, driveBridge: status });
+  });
+
+  app.post("/api/queue/submit", async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const title = String(body.title || "").trim();
+    const prompt = String(body.prompt || "").trim();
+    const project = typeof body.project === "string" ? body.project.trim() : undefined;
+    const source = typeof body.source === "string" ? body.source.trim() : "antigravity";
+    const skipNotify = body.skipNotify === true;
+    if (!prompt) {
+      res.status(400).json({ ok: false, error: "prompt is required" });
+      return;
+    }
+    const task = submitQueueTask({ title: title || prompt.slice(0, 40), prompt, project, source });
+    const driveStatus = getDriveBridgeStatus();
+    const driveRes = exportTaskToDriveInbox(task);
+    let emailTriggered = false;
+    let emailError: string | undefined;
+    if (!skipNotify) {
+      const notifyRes = await notifyQueueTaskSubmitted({
+        id: task.id,
+        title: task.title,
+        project: task.project,
+        driveMode: driveStatus.mode,
+        driveFolderName: driveStatus.folderName,
+      });
+      emailTriggered = notifyRes.sent;
+      emailError = notifyRes.error;
+    }
+    res.json({
+      ok: true,
+      task,
+      driveMode: driveStatus.mode,
+      driveExported: driveRes.exported,
+      ...(driveRes.filePath ? { driveFilePath: driveRes.filePath } : {}),
+      ...(driveRes.error ? { driveError: driveRes.error } : {}),
+      emailTriggered,
+      ...(emailError ? { emailError } : {}),
+      tasks: listQueueTasks(20),
+    });
+  });
+
+  app.post("/api/queue/notify-config", (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const saved = saveQueueNotifyConfig({
+      enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+      gmailUser: typeof body.gmailUser === "string" ? body.gmailUser : undefined,
+      gmailAppPassword: typeof body.gmailAppPassword === "string" ? body.gmailAppPassword : undefined,
+      subjectTag: typeof body.subjectTag === "string" ? body.subjectTag : undefined,
+    });
+    res.json({
+      ok: true,
+      queueNotify: {
+        enabled: saved.enabled,
+        gmailUser: saved.gmailUser,
+        hasAppPassword: Boolean(saved.gmailAppPassword),
+        subjectTag: saved.subjectTag,
+      },
+    });
+  });
+
+  app.post("/api/queue/notify-test", async (_req: Request, res: Response) => {
+    const cfg = loadQueueNotifyConfig();
+    if (!cfg.gmailUser || !cfg.gmailAppPassword) {
+      res.status(400).json({ ok: false, error: "请先保存 Gmail 邮箱与应用专用密码" });
+      return;
+    }
+    try {
+      await sendGmailTrigger({
+        gmailUser: cfg.gmailUser,
+        gmailAppPassword: cfg.gmailAppPassword,
+        subject: `${cfg.subjectTag} 测试连通性`,
+        body: "这是一封来自 Mac Remote MCP 的 Gmail SMTP 触发测试邮件。如果您收到此邮件，说明自动唤醒链路已配置成功。",
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/queue/notify-save-and-test", async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const current = loadQueueNotifyConfig();
+    const enabled = typeof body.enabled === "boolean" ? body.enabled : true;
+    const rawGmail = typeof body.gmailUser === "string" ? body.gmailUser.trim() : current.gmailUser;
+    const rawPass =
+      typeof body.gmailAppPassword === "string" ? body.gmailAppPassword.replace(/\s+/g, "") : "";
+    const subjectTag =
+      typeof body.subjectTag === "string" && body.subjectTag.trim()
+        ? body.subjectTag.trim()
+        : current.subjectTag || "[MCP-QUEUE]";
+
+    if (!enabled) {
+      const saved = saveQueueNotifyConfig({
+        enabled: false,
+        gmailUser: rawGmail,
+        ...(rawPass ? { gmailAppPassword: rawPass } : {}),
+        subjectTag,
+      });
+      res.json({
+        ok: true,
+        saved: true,
+        tested: false,
+        queueNotify: {
+          enabled: saved.enabled,
+          gmailUser: saved.gmailUser,
+          hasAppPassword: Boolean(saved.gmailAppPassword),
+          subjectTag: saved.subjectTag,
+        },
+      });
+      return;
+    }
+
+    if (!rawGmail || !rawGmail.includes("@")) {
+      res.status(400).json({ ok: false, error: "请填写有效的 Gmail 邮箱（如 name@gmail.com）" });
+      return;
+    }
+    const effectivePass = rawPass || current.gmailAppPassword;
+    if (!effectivePass) {
+      res.status(400).json({ ok: false, error: "请填写 16 位 Google 应用专用密码" });
+      return;
+    }
+
+    const saved = saveQueueNotifyConfig({
+      enabled: true,
+      gmailUser: rawGmail,
+      gmailAppPassword: effectivePass,
+      subjectTag,
+    });
+
+    try {
+      await sendGmailTrigger({
+        gmailUser: saved.gmailUser,
+        gmailAppPassword: saved.gmailAppPassword,
+        subject: `${saved.subjectTag} 测试连通性`,
+        body: "这是一封来自 Mac Remote MCP 的 Gmail SMTP 触发测试邮件。配置已热加载生效，提交异步任务时将自动发送唤醒邮件。",
+      });
+      res.json({
+        ok: true,
+        saved: true,
+        tested: true,
+        queueNotify: {
+          enabled: saved.enabled,
+          gmailUser: saved.gmailUser,
+          hasAppPassword: Boolean(saved.gmailAppPassword),
+          subjectTag: saved.subjectTag,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        saved: true,
+        tested: false,
+        error: err instanceof Error ? err.message : String(err),
+        queueNotify: {
+          enabled: saved.enabled,
+          gmailUser: saved.gmailUser,
+          hasAppPassword: Boolean(saved.gmailAppPassword),
+          subjectTag: saved.subjectTag,
+        },
+      });
+    }
+  });
+
+  app.post("/api/skills/install-antigravity", async (_req: Request, res: Response) => {
+    const scriptPath = path.join(PROJECT_ROOT, "scripts", "install-antigravity-skill.sh");
+    if (!fs.existsSync(scriptPath)) {
+      res.status(404).json({ ok: false, installed: false, error: "未找到安装脚本 install-antigravity-skill.sh" });
+      return;
+    }
+    try {
+      const { stdout } = await execFileAsync("/bin/bash", [scriptPath], {
+        cwd: PROJECT_ROOT,
+        timeout: 15000,
+      });
+      res.json({
+        ok: true,
+        installed: true,
+        output: stdout.trim(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        installed: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post("/api/queue/dismiss", (req: Request, res: Response) => {
+    const id = String((req.body as Record<string, unknown>)?.id || "").trim();
+    if (!id) {
+      res.status(400).json({ ok: false, error: "id is required" });
+      return;
+    }
+    const ok = dismissQueueTask(id);
+    res.json({ ok, tasks: listQueueTasks(20) });
   });
 
   app.post("/api/projects/add", (req: Request, res: Response) => {

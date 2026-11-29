@@ -629,6 +629,36 @@ func cmdAnalyzeImage(args: [String]) {
     ])
 }
 
+func cmdReadCloudFile(args: [String]) {
+    guard let filePath = args.first, !filePath.isEmpty else {
+        fail("read-cloud-file requires a file path")
+    }
+    let url = URL(fileURLWithPath: filePath)
+    _ = try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+    let coordinator = NSFileCoordinator()
+    var coordErr: NSError?
+    var readText: String?
+    var readErr: Error?
+    coordinator.coordinate(readingItemAt: url, options: [], error: &coordErr) { readURL in
+        do {
+            readText = try String(contentsOf: readURL, encoding: .utf8)
+        } catch {
+            readErr = error
+        }
+    }
+    if let e = coordErr {
+        fail("NSFileCoordinator error: \(e.localizedDescription)")
+    }
+    if let e = readErr {
+        fail("Read error: \(e.localizedDescription)")
+    }
+    printJSON([
+        "ok": true,
+        "path": filePath,
+        "content": readText ?? "",
+    ])
+}
+
 // MARK: - Main Dispatch
 
 let cliArgs = Array(CommandLine.arguments.dropFirst())
@@ -660,6 +690,8 @@ case "copy-image":
     cmdCopyImage(args: rest)
 case "analyze-image":
     cmdAnalyzeImage(args: rest)
+case "read-cloud-file":
+    cmdReadCloudFile(args: rest)
 default:
     fail("Unknown subcommand: \(subcommand)")
 }

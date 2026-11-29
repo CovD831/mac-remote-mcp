@@ -15,6 +15,7 @@
     "mode": "tsx src/cli-mode.ts",
     "setup": "bash scripts/setup.sh",
     "update": "bash scripts/update.sh",
+    "install:skill": "bash scripts/install-antigravity-skill.sh",
     "setup:ngrok": "bash scripts/setup-ngrok.sh",
     "tunnel": "bash scripts/start-tunnel.sh",
     "service:install": "bash scripts/install-launchagents.sh",

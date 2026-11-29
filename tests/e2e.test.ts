@@ -639,4 +639,176 @@ describe("mac-remote-mcp E2E", () => {
       assert.equal(parsed.ok, true, `Expected ok:true for helper command ${cmd}`);
     }
   });
+
+  it("10. Async collaboration notify-save-and-test hot-reload, whitespace stripping, and Antigravity skill install", async () => {
+    // 1. Validation rejects invalid email
+    const badEmailRes = await fetch(`${adminBase}/api/queue/notify-save-and-test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ gmailUser: "not-an-email", gmailAppPassword: "abcd efgh ijkl mnop" }),
+    });
+    assert.equal(badEmailRes.status, 400);
+
+    // 2. Save + test with spaces in 16-char app password -> auto-stripped & hot-reloaded
+    process.env.MCP_NOTIFY_MOCK = "ok";
+    const saveTestRes = await fetch(`${adminBase}/api/queue/notify-save-and-test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        gmailUser: "  collab.user@gmail.com  ",
+        gmailAppPassword: "abcd efgh ijkl mnop",
+      }),
+    });
+    assert.equal(saveTestRes.status, 200);
+    const saveTestJson = (await saveTestRes.json()) as {
+      ok: boolean;
+      saved: boolean;
+      tested: boolean;
+      queueNotify: { enabled: boolean; gmailUser: string; hasAppPassword: boolean; subjectTag: string };
+    };
+    assert.equal(saveTestJson.ok, true);
+    assert.equal(saveTestJson.saved, true);
+    assert.equal(saveTestJson.tested, true);
+    assert.equal(saveTestJson.queueNotify.enabled, true);
+    assert.equal(saveTestJson.queueNotify.gmailUser, "collab.user@gmail.com");
+    assert.equal(saveTestJson.queueNotify.hasAppPassword, true);
+    assert.equal(saveTestJson.queueNotify.subjectTag, "[MCP-QUEUE]");
+
+    // Verify stored notify.json stripped spaces cleanly
+    const storedNotify = JSON.parse(
+      fs.readFileSync(path.join(tmpDataDir, "notify.json"), "utf8")
+    ) as { gmailAppPassword: string };
+    assert.equal(storedNotify.gmailAppPassword, "abcdefghijklmnop");
+
+    // 3. Re-saving with blank password preserves existing password
+    const preservePassRes = await fetch(`${adminBase}/api/queue/notify-save-and-test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ gmailUser: "collab.user@gmail.com", gmailAppPassword: "" }),
+    });
+    assert.equal(preservePassRes.status, 200);
+    const preservePassJson = (await preservePassRes.json()) as { ok: boolean; tested: boolean };
+    assert.equal(preservePassJson.ok, true);
+    assert.equal(preservePassJson.tested, true);
+
+    // 4. Hot-reload works immediately when submitting a queue task
+    const submitRes = await fetch(`${adminBase}/api/queue/submit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Hot Reload Check", prompt: "Verify trigger email", project: "mac-remote-mcp" }),
+    });
+    assert.equal(submitRes.status, 200);
+    const submitJson = (await submitRes.json()) as { ok: boolean; emailTriggered: boolean };
+    assert.equal(submitJson.ok, true);
+    assert.equal(submitJson.emailTriggered, true);
+
+    // 5. SMTP error still reports saved:true, tested:false
+    process.env.MCP_NOTIFY_MOCK = "fail";
+    const failRes = await fetch(`${adminBase}/api/queue/notify-save-and-test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ gmailUser: "collab.user@gmail.com" }),
+    });
+    assert.equal(failRes.status, 500);
+    const failJson = (await failRes.json()) as { ok: boolean; saved: boolean; tested: boolean; error: string };
+    assert.equal(failJson.ok, false);
+    assert.equal(failJson.saved, true);
+    assert.equal(failJson.tested, false);
+    assert.match(failJson.error, /535/);
+    delete process.env.MCP_NOTIFY_MOCK;
+
+    // 6. One-click Antigravity skill install endpoint works and /api/state reflects installed=true
+    const installRes = await fetch(`${adminBase}/api/skills/install-antigravity`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(installRes.status, 200);
+    const installJson = (await installRes.json()) as { ok: boolean; installed: boolean };
+    assert.equal(installJson.ok, true);
+    assert.equal(installJson.installed, true);
+
+    const stateRes = await fetch(`${adminBase}/api/state`);
+    assert.equal(stateRes.status, 200);
+    const stateJson = (await stateRes.json()) as {
+      environment: { antigravitySkillInstalled: boolean };
+      queueNotify: { enabled: boolean; gmailUser: string; hasAppPassword: boolean };
+    };
+    assert.equal(stateJson.environment.antigravitySkillInstalled, true);
+    assert.equal(stateJson.queueNotify.gmailUser, "collab.user@gmail.com");
+  });
+
+  it("11. Google Drive sync route exports inbox tasks and auto-completes from outbox", async () => {
+    const fakeDriveRoot = path.join(tmpWorkspace, "fake-google-drive");
+    fs.mkdirSync(fakeDriveRoot, { recursive: true });
+
+    // 1. Configure Drive route (hybrid) -> creates inbox/outbox/archive
+    const cfgRes = await fetch(`${adminBase}/api/queue/drive-config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "drive", driveRoot: fakeDriveRoot }),
+    });
+    assert.equal(cfgRes.status, 200);
+    const cfgJson = (await cfgRes.json()) as {
+      ok: boolean;
+      driveBridge: { mode: string; ready: boolean; inboxDir: string; outboxDir: string };
+    };
+    assert.equal(cfgJson.ok, true);
+    assert.equal(cfgJson.driveBridge.mode, "drive");
+    assert.equal(cfgJson.driveBridge.ready, true);
+    assert.ok(fs.existsSync(cfgJson.driveBridge.inboxDir));
+    assert.ok(fs.existsSync(cfgJson.driveBridge.outboxDir));
+
+    // 2. Submit task -> exported to Drive inbox/<taskId>.md
+    const submitRes = await fetch(`${adminBase}/api/queue/submit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: "Drive Route E2E",
+        prompt: "Analyze architecture via Google Drive route",
+        project: "mac-remote-mcp",
+        skipNotify: true,
+      }),
+    });
+    assert.equal(submitRes.status, 200);
+    const submitJson = (await submitRes.json()) as {
+      ok: boolean;
+      driveMode: string;
+      driveExported: boolean;
+      driveFilePath?: string;
+      task: { id: string; status: string };
+    };
+    assert.equal(submitJson.ok, true);
+    assert.equal(submitJson.driveMode, "drive");
+    assert.equal(submitJson.driveExported, true);
+    assert.ok(submitJson.driveFilePath && fs.existsSync(submitJson.driveFilePath));
+    const inboxText = fs.readFileSync(submitJson.driveFilePath, "utf8");
+    assert.match(inboxText, /Analyze architecture via Google Drive route/);
+
+    // 3. Simulate Gemini Web writing raw JSON result to Drive outbox/<taskId>-result.json
+    const driveOutFile = path.join(cfgJson.driveBridge.outboxDir, `${submitJson.task.id}-result.json`);
+    fs.writeFileSync(
+      driveOutFile,
+      JSON.stringify({
+        summary: "Drive Result JSON verified",
+        resultMarkdown: "# Drive Result\n\nGoogle Drive route verified successfully.\n",
+      }),
+      "utf8"
+    );
+
+    // 4. Poll /api/queue -> auto-completes local task & archives inbox file
+    const qRes = await fetch(`${adminBase}/api/queue`);
+    assert.equal(qRes.status, 200);
+    const qJson = (await qRes.json()) as {
+      ok: boolean;
+      tasks: Array<{ id: string; status: string; progress: number; resultSummary?: string; resultPath?: string }>;
+    };
+    const syncedTask = qJson.tasks.find((t) => t.id === submitJson.task.id);
+    assert.ok(syncedTask, "Expected synced task in queue");
+    assert.equal(syncedTask.status, "completed");
+    assert.equal(syncedTask.progress, 100);
+    assert.match(syncedTask.resultSummary || "", /Drive Result/);
+    assert.ok(syncedTask.resultPath && fs.existsSync(syncedTask.resultPath));
+    assert.ok(!fs.existsSync(submitJson.driveFilePath), "Expected inbox file to be archived after completion");
+  });
 });

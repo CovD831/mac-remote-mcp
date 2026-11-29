@@ -53,12 +53,101 @@ function slugifyProjectId(nameOrPath: string): string {
   return crypto.createHash("sha256").update(nameOrPath).digest("hex").slice(0, 12);
 }
 
+function isParentOrChildPath(a: string, b: string): boolean {
+  const ra = path.resolve(a);
+  const rb = path.resolve(b);
+  if (ra === rb) return true;
+  const pa = ra.endsWith(path.sep) ? ra : ra + path.sep;
+  const pb = rb.endsWith(path.sep) ? rb : rb + path.sep;
+  return rb.startsWith(pa) || ra.startsWith(pb);
+}
+
+function isSameProject(a: ProjectRecord, b: ProjectRecord): boolean {
+  const pa = path.resolve(a.path);
+  const pb = path.resolve(b.path);
+  if (pa === pb || a.id === b.id) return true;
+  const na = a.name.trim().toLowerCase();
+  const nb = b.name.trim().toLowerCase();
+  if (na && nb && na === nb) return true;
+  return false;
+}
+
+function mergeProjectRecords(existing: ProjectRecord, incoming: ProjectRecord): ProjectRecord {
+  const pExisting = path.resolve(existing.path);
+  const pIncoming = path.resolve(incoming.path);
+  // Prefer the shallower (parent/root) directory when one contains the other
+  let canonicalPath = pIncoming;
+  let extraAlias = "";
+  if (isParentOrChildPath(pExisting, pIncoming) && pExisting !== pIncoming) {
+    if (pExisting.length <= pIncoming.length) {
+      canonicalPath = pExisting;
+      extraAlias = path.basename(pIncoming);
+    } else {
+      canonicalPath = pIncoming;
+      extraAlias = path.basename(pExisting);
+    }
+  } else if (pExisting === pIncoming) {
+    canonicalPath = pExisting;
+  }
+
+  const newer =
+    (incoming.updatedAt || "") >= (existing.updatedAt || "") ? incoming : existing;
+  const older = newer === incoming ? existing : incoming;
+
+  const mergedAliases = Array.from(
+    new Set(
+      [
+        ...(existing.aliases || []),
+        ...(incoming.aliases || []),
+        ...(extraAlias ? [extraAlias] : []),
+      ]
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+
+  const chatMap = new Map<string, ProjectChatLink>();
+  for (const c of [...(older.chats || []), ...(newer.chats || [])]) {
+    if (c.url) chatMap.set(c.url, c);
+  }
+
+  return {
+    id: slugifyProjectId(canonicalPath),
+    name: newer.name || older.name,
+    aliases: mergedAliases,
+    path: canonicalPath,
+    updatedAt: newer.updatedAt || older.updatedAt,
+    lastSummary: newer.lastSummary || older.lastSummary,
+    ...(chatMap.size > 0 ? { chats: Array.from(chatMap.values()) } : {}),
+  };
+}
+
+function dedupeProjectList(records: ProjectRecord[]): { list: ProjectRecord[]; changed: boolean } {
+  const result: ProjectRecord[] = [];
+  let changed = false;
+  for (const rec of records) {
+    const idx = result.findIndex((existing) => isSameProject(existing, rec));
+    if (idx >= 0) {
+      result[idx] = mergeProjectRecords(result[idx], rec);
+      changed = true;
+    } else {
+      result.push(rec);
+    }
+  }
+  return { list: result, changed };
+}
+
 function loadProjectIndex(): ProjectRecord[] {
   const p = getProjectsIndexPath();
   if (!fs.existsSync(p)) return [];
   try {
     const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
-    return Array.isArray(parsed) ? (parsed as ProjectRecord[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    const { list, changed } = dedupeProjectList(parsed as ProjectRecord[]);
+    if (changed) {
+      saveProjectIndex(list);
+    }
+    return list;
   } catch {
     return [];
   }
@@ -74,15 +163,9 @@ function saveProjectIndex(records: ProjectRecord[]): void {
 
 function upsertProjectRecord(record: ProjectRecord): void {
   const list = loadProjectIndex();
-  const idx = list.findIndex((r) => r.path === record.path || r.id === record.id);
+  const idx = list.findIndex((r) => isSameProject(r, record));
   if (idx >= 0) {
-    const existing = list[idx];
-    const mergedAliases = Array.from(new Set([...(existing.aliases || []), ...(record.aliases || [])]));
-    list[idx] = {
-      ...existing,
-      ...record,
-      aliases: mergedAliases,
-    };
+    list[idx] = mergeProjectRecords(list[idx], record);
   } else {
     list.unshift(record);
   }

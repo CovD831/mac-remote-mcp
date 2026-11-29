@@ -44,6 +44,7 @@ struct EnvInfo: Codable {
     var hasTailscale: Bool
     var autostartEnabled: Bool
     var ngrokAgentRunning: Bool
+    var antigravitySkillInstalled: Bool?
 }
 
 struct PermInfo: Codable {
@@ -110,6 +111,50 @@ struct AuditItem: Codable, Identifiable {
     var error: String?
 }
 
+struct QueueSubTaskItem: Codable, Identifiable {
+    var label: String
+    var status: String
+    var id: String { "\(label)-\(status)" }
+}
+
+struct QueueTaskItem: Codable, Identifiable {
+    var id: String
+    var title: String
+    var prompt: String
+    var project: String?
+    var source: String
+    var status: String
+    var progress: Int
+    var stage: String
+    var subTasks: [QueueSubTaskItem]?
+    var resultPath: String?
+    var resultSummary: String?
+    var error: String?
+    var createdAt: String
+    var updatedAt: String
+    var completedAt: String?
+
+    var isActive: Bool { status == "pending" || status == "running" }
+}
+
+struct QueueNotifyInfo: Codable {
+    var enabled: Bool
+    var gmailUser: String
+    var hasAppPassword: Bool
+    var subjectTag: String
+}
+
+struct DriveBridgeInfo: Codable {
+    var mode: String
+    var driveRoot: String
+    var folderName: String
+    var queueDir: String
+    var ready: Bool
+    var detectedRoots: [String]?
+    var lastSyncAt: String?
+    var lastError: String?
+}
+
 struct AdminStateResponse: Codable {
     var policy: PolicyState
     var oauth: OAuthStats
@@ -118,6 +163,9 @@ struct AdminStateResponse: Codable {
     var environment: EnvInfo?
     var permissions: PermInfo?
     var projects: [WorkspaceItem]?
+    var queue: [QueueTaskItem]?
+    var driveBridge: DriveBridgeInfo?
+    var queueNotify: QueueNotifyInfo?
     var usage: UsageSummary?
     var audit: [AuditItem]?
 }
@@ -553,10 +601,28 @@ final class MCPStore: ObservableObject {
     @Published var accessibilityGranted: Bool = false
     @Published var screenRecordingGranted: Bool = false
     @Published var projects: [WorkspaceItem] = []
+    @Published var queueTasks: [QueueTaskItem] = []
+    @Published var queueNotifyEnabled: Bool = false
+    @Published var queueNotifyGmail: String = ""
+    @Published var queueNotifyHasPass: Bool = false
+    @Published var queueNotifyTag: String = "[MCP-QUEUE]"
+    @Published var testingNotify: Bool = false
+    @Published var driveBridgeMode: String = "tunnel"
+    @Published var driveBridgeRoot: String = ""
+    @Published var driveBridgeFolderName: String = "MacRemoteMCP-Queue"
+    @Published var driveBridgeQueueDir: String = ""
+    @Published var driveBridgeReady: Bool = false
+    @Published var driveBridgeDetectedRoots: [String] = []
+    @Published var driveBridgeLastError: String = ""
+    @Published var savingDriveBridge: Bool = false
+    @Published var antigravitySkillInstalled: Bool = false
+    @Published var installingSkill: Bool = false
     @Published var scannedTabs: [ScannedBrowserTab] = []
     @Published var scanningBrowserTabs: Bool = false
     @Published var usage: UsageSummary? = nil
     @Published var audit: [AuditItem] = []
+
+    var onQueueUpdate: (([QueueTaskItem]) -> Void)?
 
     @Published var busyTunnel = false
     @Published var testingTunnel = false
@@ -742,6 +808,7 @@ final class MCPStore: ObservableObject {
                     self.hasTailscale = env.hasTailscale
                     self.autostartEnabled = env.autostartEnabled
                     self.ngrokAgentRunning = env.ngrokAgentRunning
+                    self.antigravitySkillInstalled = env.antigravitySkillInstalled ?? false
                 }
 
                 if !self.mcpUrl.isEmpty {
@@ -756,6 +823,25 @@ final class MCPStore: ObservableObject {
                 self.backendScreenRecording = decoded.permissions?.screenRecording ?? false
                 self.refreshLocalPermissions()
                 if let p = decoded.projects { self.projects = p }
+                if let q = decoded.queue {
+                    self.queueTasks = q
+                    self.onQueueUpdate?(q)
+                }
+                if let d = decoded.driveBridge {
+                    self.driveBridgeMode = d.mode
+                    self.driveBridgeRoot = d.driveRoot
+                    self.driveBridgeFolderName = d.folderName
+                    self.driveBridgeQueueDir = d.queueDir
+                    self.driveBridgeReady = d.ready
+                    self.driveBridgeDetectedRoots = d.detectedRoots ?? []
+                    self.driveBridgeLastError = d.lastError ?? ""
+                }
+                if let n = decoded.queueNotify {
+                    self.queueNotifyEnabled = n.enabled
+                    self.queueNotifyGmail = n.gmailUser
+                    self.queueNotifyHasPass = n.hasAppPassword
+                    self.queueNotifyTag = n.subjectTag
+                }
                 self.usage = decoded.usage
                 self.audit = decoded.audit ?? []
 
@@ -1011,6 +1097,150 @@ final class MCPStore: ObservableObject {
 
     func openURL(_ raw: String) {
         if let u = URL(string: raw) { NSWorkspace.shared.open(u) }
+    }
+
+    func saveAndTestQueueNotify(gmailUser: String, appPassword: String, completion: ((Bool) -> Void)? = nil) {
+        let cleanedUser = gmailUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedPass = appPassword.replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
+        var body: [String: Any] = [
+            "enabled": true,
+            "gmailUser": cleanedUser,
+            "subjectTag": "[MCP-QUEUE]"
+        ]
+        if !cleanedPass.isEmpty {
+            body["gmailAppPassword"] = cleanedPass
+        }
+        testingNotify = true
+        postJSON("/api/queue/notify-save-and-test", body: body) { ok, json in
+            self.testingNotify = false
+            if ok {
+                self.queueNotifyEnabled = true
+                self.queueNotifyGmail = cleanedUser
+                self.queueNotifyHasPass = true
+                self.showToast("已热加载保存，测试触发邮件已发送至 Gmail")
+            } else {
+                let errMsg = (json["error"] as? String) ?? "保存或测试发送失败"
+                let saved = (json["saved"] as? Bool) ?? false
+                self.showToast(saved ? "配置已保存，但测试发送失败：\(errMsg)" : errMsg)
+            }
+            completion?(ok)
+        }
+    }
+
+    func setQueueNotifyEnabled(_ enabled: Bool) {
+        postJSON("/api/queue/notify-config", body: ["enabled": enabled]) { ok, json in
+            if ok {
+                self.queueNotifyEnabled = enabled
+                self.showToast(enabled ? "已开启 Gmail 自动唤醒" : "已暂停 Gmail 自动唤醒")
+            } else {
+                self.showToast((json["error"] as? String) ?? "更新失败")
+            }
+        }
+    }
+
+    func installAntigravitySkill() {
+        installingSkill = true
+        postJSON("/api/skills/install-antigravity", body: [:]) { ok, json in
+            self.installingSkill = false
+            if ok {
+                self.antigravitySkillInstalled = true
+                self.showToast("已一键安装反重力技能（~/.gemini/antigravity/skills）")
+            } else {
+                self.showToast((json["error"] as? String) ?? "安装技能失败")
+            }
+        }
+    }
+
+    func saveDriveBridgeConfig(mode: String? = nil, driveRoot: String? = nil) {
+        var body: [String: Any] = [:]
+        if let m = mode { body["mode"] = m }
+        if let r = driveRoot { body["driveRoot"] = r }
+        savingDriveBridge = true
+        postJSON("/api/queue/drive-config", body: body) { ok, json in
+            self.savingDriveBridge = false
+            if ok {
+                if let d = json["driveBridge"] as? [String: Any] {
+                    if let m = d["mode"] as? String { self.driveBridgeMode = m }
+                    if let r = d["driveRoot"] as? String { self.driveBridgeRoot = r }
+                    if let f = d["folderName"] as? String { self.driveBridgeFolderName = f }
+                    if let q = d["queueDir"] as? String { self.driveBridgeQueueDir = q }
+                    if let ready = d["ready"] as? Bool { self.driveBridgeReady = ready }
+                    if let err = d["lastError"] as? String { self.driveBridgeLastError = err }
+                }
+                let modeLabel = self.driveBridgeMode == "drive" ? "Google Drive 同步路线" : (self.driveBridgeMode == "hybrid" ? "双轨并行（直连 + 云盘）" : "直连公网通道")
+                self.showToast("传输路线已切换为：\(modeLabel)")
+            } else {
+                self.showToast((json["error"] as? String) ?? "保存 Google Drive 配置失败")
+            }
+        }
+    }
+
+    func pickDriveFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "设为同步目录"
+        panel.message = "选择本机 Google Drive 的「我的云端硬盘」目录（将自动创建 MacRemoteMCP-Queue）"
+        let cloudDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/CloudStorage")
+        if FileManager.default.fileExists(atPath: cloudDir.path) {
+            panel.directoryURL = cloudDir
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            let nextMode = self.driveBridgeMode == "tunnel" ? "hybrid" : self.driveBridgeMode
+            self.saveDriveBridgeConfig(mode: nextMode, driveRoot: url.path)
+        }
+    }
+
+    func copyGeminiWakeupPrompt(openGemini: Bool = false) {
+        let folder = driveBridgeFolderName.isEmpty ? "MacRemoteMCP-Queue" : driveBridgeFolderName
+        let useEmailTrigger = queueNotifyEnabled && queueNotifyHasPass
+        let prompt: String
+        if useEmailTrigger {
+            if driveBridgeMode == "drive" {
+                prompt = """
+                请帮我创建一个 Gmail 自动触发的定时任务：每当收到主题包含 "[MCP-QUEUE]" 的新邮件时，从邮件中提取 Task ID，读取 Google Drive 中「\(folder)/inbox/<taskId>.md」里的任务要求并完成执行，完成后以 application/json 格式在 Google Drive 的「\(folder)/outbox/」创建「<taskId>-result.json」（包含 summary 与 resultMarkdown 字段）。
+                """
+            } else if driveBridgeMode == "hybrid" {
+                prompt = """
+                请帮我创建一个 Gmail 自动触发的定时任务：每当收到主题包含 "[MCP-QUEUE]" 的新邮件时，优先通过 Local Bridge 调用 queue_claim_task 领取待办任务、定期调用 queue_update_progress 上报实时进度、完成后调用 queue_complete_task 写回结果；若本机隧道暂不可达，则直接读取 Google Drive「\(folder)/inbox/<taskId>.md」并以 application/json 格式写入「\(folder)/outbox/<taskId>-result.json」（含 summary 与 resultMarkdown）。
+                """
+            } else {
+                prompt = """
+                请帮我创建一个 Gmail 自动触发的定时任务：每当收到主题包含 "[MCP-QUEUE]" 的新邮件时，立即通过 Local Bridge 调用 queue_claim_task 领取本地待办任务；执行过程中定期调用 queue_update_progress 上报实时进度到 Mac 悬浮窗；完成后调用 queue_complete_task 将完整 Markdown 结果写回本地 outbox。
+                """
+            }
+        } else {
+            if driveBridgeMode == "drive" {
+                prompt = """
+                请帮我创建一个大约每小时执行一次的定时任务：仅当 Google Drive 的「\(folder)/inbox」中存在尚未在「\(folder)/outbox」生成结果的 .md 任务文件时触发；读取任务内容并独立完成执行，完成后以 application/json 格式在「\(folder)/outbox」创建「<taskId>-result.json」（包含 taskId、summary 与 resultMarkdown 字段）；若无待办任务则跳过不打扰。
+                """
+            } else if driveBridgeMode == "hybrid" {
+                prompt = """
+                请帮我创建一个大约每小时执行一次的定时任务：检查本机 Local Bridge 待办队列或 Google Drive「\(folder)/inbox」中是否存在尚未处理的任务；若有，优先通过 Local Bridge 调用 queue_claim_task 领取、queue_update_progress 报进度并用 queue_complete_task 回传，若本机隧道不可达则直接读取云盘 inbox 并将结果以 application/json 写入「\(folder)/outbox/<taskId>-result.json」；若无待办则跳过不打扰。
+                """
+            } else {
+                prompt = """
+                请帮我创建一个大约每小时执行一次的定时任务：通过 Local Bridge 检查本地异步任务队列中是否有待办任务；若有，则调用 queue_claim_task 领取并执行，过程中调用 queue_update_progress 上报实时进度，完成后调用 queue_complete_task 将完整 Markdown 结果写回本地 outbox；若无待办则跳过不打扰。
+                """
+            }
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+        if openGemini {
+            openURL("https://gemini.google.com/app")
+            showToast(useEmailTrigger ? "已复制即时唤醒指令并打开 Gemini，直接粘贴发送即可" : "已复制每小时定时巡检指令并打开 Gemini，直接粘贴发送即可")
+        } else {
+            showToast(useEmailTrigger ? "已复制 Gmail 即时唤醒指令，粘贴发给 Gemini 一次即可生效" : "已复制每小时定时巡检指令，粘贴发给 Gemini 一次即可自动领单")
+        }
+    }
+
+    func dismissQueueTask(id: String) {
+        postJSON("/api/queue/dismiss", body: ["id": id]) { _, _ in }
+    }
+
+    func openFile(_ path: String) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }
 
     func openFolder(_ path: String) {
@@ -1538,6 +1768,11 @@ struct MainAppWindowView: View {
     @State private var draftTempMediaEnabled: Bool
     @State private var draftTempMediaTtl: Int
     @State private var draftTempMediaMax: Int
+    @State private var draftNotifyEnabled: Bool = false
+    @State private var draftNotifyGmail: String = ""
+    @State private var draftNotifyPass: String = ""
+    @State private var asyncCollabExpanded: Bool = false
+    @State private var syncedNotifyOnce = false
     @State private var syncedPolicyOnce = false
 
     init(
@@ -1713,6 +1948,14 @@ struct MainAppWindowView: View {
         .onChange(of: store.allowedRoots) {
             if !syncedPolicyOnce { syncPolicyFromStore() }
         }
+        .onChange(of: store.queueNotifyGmail) {
+            if draftNotifyGmail.isEmpty && !store.queueNotifyGmail.isEmpty {
+                draftNotifyGmail = store.queueNotifyGmail
+            }
+        }
+        .onChange(of: store.queueNotifyEnabled) {
+            draftNotifyEnabled = store.queueNotifyEnabled
+        }
     }
 
     private func syncFromStore() {
@@ -1735,6 +1978,11 @@ struct MainAppWindowView: View {
         draftTempMediaEnabled = store.tempMediaEnabled
         draftTempMediaTtl = store.tempMediaTtlSeconds
         draftTempMediaMax = store.tempMediaMaxItems
+        if !syncedNotifyOnce {
+            draftNotifyEnabled = store.queueNotifyEnabled
+            draftNotifyGmail = store.queueNotifyGmail
+            syncedNotifyOnce = true
+        }
         syncedPolicyOnce = true
     }
 
@@ -2204,6 +2452,8 @@ struct MainAppWindowView: View {
                 .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
             }
 
+            asyncCollabCard
+
             if !store.scannedTabs.isEmpty && !store.projects.isEmpty {
                 FrostedCard(cornerRadius: DS.rCard, padding: DS.md) {
                     VStack(alignment: .leading, spacing: DS.sm) {
@@ -2268,6 +2518,393 @@ struct MainAppWindowView: View {
                 }
             }
         }
+    }
+
+    private var asyncCollabCard: some View {
+        let notifyReady = store.queueNotifyEnabled && store.queueNotifyHasPass
+        let tunnelReady = store.tunnelStatus != .unconfigured && !store.mcpUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let driveReady = store.driveBridgeReady
+        let hybridReady = tunnelReady && driveReady
+        let anyTransportReady = tunnelReady || driveReady
+        let activeMode: String = {
+            if !anyTransportReady { return "none" }
+            if store.driveBridgeMode == "hybrid" && hybridReady { return "hybrid" }
+            if store.driveBridgeMode == "drive" && driveReady { return "drive" }
+            if store.driveBridgeMode == "tunnel" && tunnelReady { return "tunnel" }
+            if tunnelReady { return "tunnel" }
+            if driveReady { return "drive" }
+            return "none"
+        }()
+        let modeBadgeText: String = {
+            switch activeMode {
+            case "drive": return "云盘路线"
+            case "hybrid": return "直连+云盘"
+            case "tunnel": return "直连通道"
+            default: return "待配置通道"
+            }
+        }()
+
+        return FrostedCard(cornerRadius: DS.rCard, padding: DS.lg) {
+            VStack(alignment: .leading, spacing: DS.md) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        asyncCollabExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: DS.sm) {
+                        Image(systemName: "arrow.triangle.2.circlepath.circle")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text("反重力异步协作")
+                            .font(.system(size: 14, weight: .semibold))
+                            .tracking(-0.2)
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(anyTransportReady ? Color.green : Color.secondary.opacity(0.45))
+                                .frame(width: 6, height: 6)
+                            Text(modeBadgeText)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(notifyReady ? Color.green : (anyTransportReady ? Color.blue.opacity(0.75) : Color.secondary.opacity(0.45)))
+                                .frame(width: 6, height: 6)
+                            Text(notifyReady ? "Gmail 即时唤醒" : (anyTransportReady ? "定时巡检模式" : "未配置唤醒"))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+
+                        if store.antigravitySkillInstalled {
+                            Text("技能已装")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Color.green.opacity(0.9))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.green.opacity(0.12)))
+                        }
+                        Spacer()
+                        Image(systemName: asyncCollabExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if asyncCollabExpanded {
+                    VStack(alignment: .leading, spacing: DS.md) {
+                        // 1. 当前生效模式（仅已配置的通道可点亮切换，未配置置灰）
+                        VStack(alignment: .leading, spacing: DS.xs) {
+                            HStack(spacing: DS.sm) {
+                                Text("当前模式")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.primary.opacity(0.85))
+
+                                HStack(spacing: 3) {
+                                    transportModePill(
+                                        title: "直连通道",
+                                        selected: activeMode == "tunnel",
+                                        enabled: tunnelReady,
+                                        disabledHint: "需先在「配置」页启用公网隧道"
+                                    ) {
+                                        store.saveDriveBridgeConfig(mode: "tunnel")
+                                    }
+                                    transportModePill(
+                                        title: "Google Drive",
+                                        selected: activeMode == "drive",
+                                        enabled: driveReady,
+                                        disabledHint: "需先在下方选择 Google Drive 同步目录"
+                                    ) {
+                                        store.saveDriveBridgeConfig(mode: "drive")
+                                    }
+                                    transportModePill(
+                                        title: "双轨同步",
+                                        selected: activeMode == "hybrid",
+                                        enabled: hybridReady,
+                                        disabledHint: "需同时配置公网隧道与 Google Drive 目录"
+                                    ) {
+                                        store.saveDriveBridgeConfig(mode: "hybrid")
+                                    }
+                                }
+                                .padding(3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.primary.opacity(0.06))
+                                )
+                                .disabled(store.savingDriveBridge)
+                                Spacer()
+                            }
+
+                            Text(
+                                activeMode == "none"
+                                    ? "当前未配置任何传输通道，请先完成下方「直连公网隧道」或「Google Drive 目录」中的至少一项。"
+                                    : (activeMode == "tunnel"
+                                        ? "直连本机（毫秒级实时进度）；配好下方 Google Drive 目录后可随时切至云盘或双轨。"
+                                        : (activeMode == "drive"
+                                            ? "零隧道纯云盘异步收发（适合大文件与离线缓冲，同步延迟约几秒～十几秒）。"
+                                            : "直连实时进度 + 云盘 inbox/outbox 自动备份兜底，兼顾速度与容错。"))
+                            )
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(2)
+                        }
+
+                        // 2. 两条传输通道配置（始终并列可见，配好哪条就能切哪条）
+                        VStack(alignment: .leading, spacing: DS.sm) {
+                            Text("传输通道配置")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.primary.opacity(0.85))
+
+                            // 通道 A：直连公网隧道
+                            HStack(spacing: DS.sm) {
+                                Circle()
+                                    .fill(tunnelReady ? Color.green : Color.secondary.opacity(0.35))
+                                    .frame(width: 7, height: 7)
+                                Text("直连隧道")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .frame(width: 82, alignment: .leading)
+                                Text(tunnelReady ? store.mcpUrl : "未配置公网隧道")
+                                    .font(.system(size: 11.5, design: tunnelReady ? .monospaced : .default))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                if !tunnelReady {
+                                    Button("去配置") {
+                                        selectedTab = .setup
+                                    }
+                                    .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                    .fixedSize()
+                                } else {
+                                    Text("已就绪")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(Color.green.opacity(0.9))
+                                }
+                            }
+                            .padding(.horizontal, DS.sm)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
+                                    .fill(Color.primary.opacity(0.04))
+                            )
+
+                            // 通道 B：Google Drive 同步目录
+                            HStack(spacing: DS.sm) {
+                                Circle()
+                                    .fill(driveReady ? Color.green : Color.secondary.opacity(0.35))
+                                    .frame(width: 7, height: 7)
+                                Text("Google Drive")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .frame(width: 82, alignment: .leading)
+                                Text(
+                                    driveReady
+                                        ? store.driveBridgeQueueDir
+                                        : (store.driveBridgeDetectedRoots.isEmpty
+                                            ? "未配置同步目录"
+                                            : "检测到云盘，点击一键绑定或自选目录")
+                                )
+                                .font(.system(size: 11.5, design: driveReady ? .monospaced : .default))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                Spacer()
+                                if !driveReady, let firstDetected = store.driveBridgeDetectedRoots.first {
+                                    Button("一键绑定") {
+                                        let targetMode = tunnelReady ? "hybrid" : "drive"
+                                        store.saveDriveBridgeConfig(mode: targetMode, driveRoot: firstDetected)
+                                    }
+                                    .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                    .fixedSize()
+                                }
+                                Button(driveReady ? "更改" : "选择目录") {
+                                    store.pickDriveFolder()
+                                }
+                                .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                .fixedSize()
+                                if driveReady && !store.driveBridgeQueueDir.isEmpty {
+                                    Button("打开") {
+                                        store.openFolder(store.driveBridgeQueueDir)
+                                    }
+                                    .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                    .fixedSize()
+                                    Button("清除") {
+                                        store.saveDriveBridgeConfig(mode: "tunnel", driveRoot: "")
+                                    }
+                                    .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                    .fixedSize()
+                                }
+                            }
+                            .padding(.horizontal, DS.sm)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
+                                    .fill(Color.primary.opacity(0.04))
+                            )
+
+                            if !store.driveBridgeLastError.isEmpty {
+                                Text(store.driveBridgeLastError)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.red.opacity(0.85))
+                            }
+                        }
+
+                        Divider().opacity(0.45)
+
+                        // 3. 自动唤醒方式（未配 Gmail 可直接用定时巡检，配了 Gmail 升级为即时唤醒）
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(notifyReady ? "自动唤醒方式：Gmail 即时唤醒（直连与云盘共用）" : "自动唤醒方式：定时巡检兜底（可选配 Gmail 升级为即时唤醒）")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.primary.opacity(0.85))
+                            Text(
+                                notifyReady
+                                    ? "派单时自动发送 [MCP-QUEUE] 邮件即时叫醒网页版 Gemini；点击下方按钮复制指令发给 Gemini 一次即永久生效。"
+                                    : "不配 Gmail 也可自动领单：点击下方「一键配置定时巡检」复制指令发给 Gemini 一次（约每小时自动领单）；填入 Gmail 专用密码可升级为派单后即时唤醒。"
+                            )
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(2)
+                        }
+
+                        if store.queueNotifyHasPass {
+                            Toggle("提交异步任务时自动发送 [MCP-QUEUE] 唤醒邮件", isOn: $draftNotifyEnabled)
+                                .toggleStyle(.switch)
+                                .font(.system(size: 12.5))
+                                .onChange(of: draftNotifyEnabled) {
+                                    if draftNotifyEnabled != store.queueNotifyEnabled {
+                                        store.setQueueNotifyEnabled(draftNotifyEnabled)
+                                    }
+                                }
+                        }
+
+                        VStack(alignment: .leading, spacing: DS.sm) {
+                            RecessedField(
+                                placeholder: "默认收发 Gmail 邮箱（如 name@gmail.com）",
+                                text: $draftNotifyGmail
+                            )
+                            HStack(spacing: DS.sm) {
+                                RecessedField(
+                                    placeholder: store.queueNotifyHasPass
+                                        ? "16 位应用专用密码（已保存，留空保持）"
+                                        : "16 位 Google 应用专用密码（粘贴自动去空格）",
+                                    text: $draftNotifyPass,
+                                    isSecure: true
+                                )
+                                .onChange(of: draftNotifyPass) {
+                                    let cleaned = draftNotifyPass.replacingOccurrences(
+                                        of: "\\s+",
+                                        with: "",
+                                        options: .regularExpression
+                                    )
+                                    if cleaned != draftNotifyPass {
+                                        draftNotifyPass = cleaned
+                                    }
+                                }
+
+                                Button("去 Google 生成 ↗") {
+                                    store.openURL("https://myaccount.google.com/apppasswords")
+                                }
+                                .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                .fixedSize()
+                            }
+                        }
+
+                        HStack(spacing: DS.sm) {
+                            Button(store.testingNotify ? "保存并测试中..." : "保存并测试") {
+                                store.saveAndTestQueueNotify(
+                                    gmailUser: draftNotifyGmail,
+                                    appPassword: draftNotifyPass
+                                ) { ok in
+                                    if ok {
+                                        draftNotifyPass = ""
+                                        draftNotifyEnabled = true
+                                    }
+                                }
+                            }
+                            .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+                            .disabled(store.testingNotify || draftNotifyGmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                            Button {
+                                store.installAntigravitySkill()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: store.antigravitySkillInstalled ? "checkmark.circle" : "square.and.arrow.down")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(store.installingSkill ? "安装中..." : "一键安装反重力技能")
+                                }
+                            }
+                            .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                            .disabled(store.installingSkill)
+
+                            Button {
+                                store.copyGeminiWakeupPrompt(openGemini: false)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(notifyReady ? "复制即时唤醒指令" : "复制定时巡检指令")
+                                }
+                            }
+                            .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+
+                            Button {
+                                store.copyGeminiWakeupPrompt(openGemini: true)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.up.right.square")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text("去 Gemini 粘贴")
+                                }
+                            }
+                            .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+
+                            Spacer()
+                        }
+                    }
+                    .padding(.top, DS.xs)
+                }
+            }
+        }
+    }
+
+    private func transportModePill(
+        title: String,
+        selected: Bool,
+        enabled: Bool,
+        disabledHint: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            if enabled {
+                action()
+            } else {
+                store.showToast(disabledHint)
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                .foregroundStyle(
+                    !enabled
+                        ? Color.secondary.opacity(0.42)
+                        : (selected ? Color.primary : Color.secondary)
+                )
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(selected && enabled ? Color(NSColor.controlBackgroundColor).opacity(0.95) : Color.clear)
+                        .shadow(color: selected && enabled ? Color.black.opacity(0.08) : Color.clear, radius: 2, x: 0, y: 1)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(enabled ? title : disabledHint)
     }
 
     private func workspaceCard(_ proj: WorkspaceItem) -> some View {
@@ -2869,6 +3506,120 @@ struct FloatingHudView: View {
     }
 }
 
+// MARK: - Live Floating Task Progress HUD (Dynamic Island-style Liquid Glass Pill)
+
+struct LiveTaskHudView: View {
+    @ObservedObject var store: MCPStore
+    var onClose: () -> Void
+    @State private var expanded = false
+
+    private var visibleTask: QueueTaskItem? {
+        store.queueTasks.first(where: { $0.isActive }) ?? store.queueTasks.first
+    }
+
+    private func dotColor(for status: String) -> Color {
+        switch status {
+        case "running": return Color(red: 0.0, green: 0.48, blue: 1.0)
+        case "pending": return Color.orange.opacity(0.9)
+        case "completed": return Color.green.opacity(0.9)
+        default: return Color.red.opacity(0.85)
+        }
+    }
+
+    var body: some View {
+        if let task = visibleTask {
+            VStack(alignment: .leading, spacing: DS.sm) {
+                HStack(spacing: DS.sm) {
+                    Circle()
+                        .fill(dotColor(for: task.status))
+                        .frame(width: 7, height: 7)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(task.title)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .lineLimit(1)
+                        Text(task.stage)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Text("\(task.progress)%")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() }
+                    } label: {
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Slim Apple-style progress bar
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.primary.opacity(0.10))
+                            .frame(height: 4)
+                        Capsule()
+                            .fill(task.status == "completed" ? Color.green.opacity(0.9) : Color(red: 0.0, green: 0.48, blue: 1.0))
+                            .frame(width: max(6, geo.size.width * CGFloat(task.progress) / 100.0), height: 4)
+                            .animation(.easeInOut(duration: 0.25), value: task.progress)
+                    }
+                }
+                .frame(height: 4)
+
+                if expanded, let subs = task.subTasks, !subs.isEmpty {
+                    Divider().opacity(0.18)
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(subs) { sub in
+                            HStack(spacing: 6) {
+                                Image(systemName: sub.status == "done" ? "checkmark.circle.fill" : (sub.status == "running" ? "circle.inset.filled" : (sub.status == "failed" ? "xmark.circle.fill" : "circle")))
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(sub.status == "done" ? Color.green : (sub.status == "running" ? Color(red: 0.0, green: 0.48, blue: 1.0) : Color.secondary))
+                                Text(sub.label)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(sub.status == "done" ? .secondary : .primary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+
+                if task.status == "completed", let resultPath = task.resultPath, !resultPath.isEmpty {
+                    HStack {
+                        if let sum = task.resultSummary, !sum.isEmpty {
+                            Text(sum)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button("查看成果") {
+                            store.openFile(resultPath)
+                        }
+                        .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+                    }
+                }
+            }
+            .padding(DS.md)
+            .frame(width: 316)
+            .background(LiquidGlassSurface(cornerRadius: DS.rCard))
+            .clipShape(RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
+            .shadow(color: Color.black.opacity(0.24), radius: 20, x: 0, y: 10)
+        }
+    }
+}
+
 // MARK: - AppDelegate
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -2876,14 +3627,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private var menuPanel: BorderlessGlassPanel?
     private var hudPanel: BorderlessGlassPanel?
+    private var taskHudPanel: BorderlessGlassPanel?
+    private var taskHudDismissedId: String? = nil
+    private var taskHudAutoHideWork: DispatchWorkItem?
     private var mainWindow: NSWindow?
     private var clickOutsideMonitor: Any?
     private var serverProcess: Process?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
         setupStatusBar()
         store.onStatusChange = { [weak self] paused, tunnelOffline in
             self?.updateStatusIcon(paused: paused, tunnelOffline: tunnelOffline)
+        }
+        store.onQueueUpdate = { [weak self] tasks in
+            self?.syncTaskHud(tasks: tasks)
         }
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
@@ -2901,6 +3659,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
         }
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "退出 Mac Remote MCP", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApplication.shared.mainMenu = mainMenu
     }
 
     @objc private func handleSystemDidWake(_ notification: Notification) {
@@ -3079,6 +3868,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let v = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: v.maxX - panel.frame.width - 16, y: v.maxY - panel.frame.height - 16))
         }
+    }
+
+    private func syncTaskHud(tasks: [QueueTaskItem]) {
+        let active = tasks.first(where: { $0.isActive })
+        let latest = active ?? tasks.first
+
+        guard let target = latest else {
+            taskHudPanel?.orderOut(nil)
+            return
+        }
+
+        // If user already closed this completed task, keep hidden until a new active task arrives
+        if !target.isActive && taskHudDismissedId == target.id {
+            return
+        }
+
+        if target.isActive {
+            taskHudAutoHideWork?.cancel()
+            taskHudDismissedId = nil
+            ensureTaskHudVisible()
+        } else if taskHudPanel?.isVisible == true {
+            // Task just transitioned from active -> completed/failed; auto-hide after 12s
+            taskHudAutoHideWork?.cancel()
+            let finishedId = target.id
+            let work = DispatchWorkItem { [weak self] in
+                self?.taskHudDismissedId = finishedId
+                self?.taskHudPanel?.orderOut(nil)
+            }
+            taskHudAutoHideWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12.0, execute: work)
+        }
+    }
+
+    private func ensureTaskHudVisible() {
+        if let panel = taskHudPanel {
+            if !panel.isVisible {
+                positionHudTopRight(panel)
+                panel.orderFrontRegardless()
+            }
+            return
+        }
+        let view = LiveTaskHudView(store: store, onClose: { [weak self] in
+            if let cur = self?.store.queueTasks.first {
+                self?.taskHudDismissedId = cur.id
+            }
+            self?.taskHudPanel?.orderOut(nil)
+        })
+        let hosting = NSHostingView(rootView: view)
+        let panel = BorderlessGlassPanel(contentView: hosting, size: NSSize(width: 336, height: 220), draggable: true)
+        positionHudTopRight(panel)
+        panel.orderFrontRegardless()
+        self.taskHudPanel = panel
     }
 
     private func openMainWindow() {
