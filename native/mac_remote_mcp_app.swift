@@ -238,6 +238,8 @@ struct LiquidSegmentBar<Option: Hashable & Identifiable>: View {
                 } label: {
                     Text(label(opt))
                         .font(.system(size: 12.5, weight: active ? .semibold : .regular))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(active ? Color.primary : Color.secondary)
                         .padding(.horizontal, DS.md)
                         .padding(.vertical, 6)
@@ -353,32 +355,34 @@ final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
-/// Highlighted Blue Pill Button for Update CTA (with crisp download icon).
+/// Restrained Liquid Glass Update Pill (matches the monochrome glass system, with a subtle blue tint & icon).
 struct AppleBlueUpdateButtonStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var scheme
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(Color.white)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Color.primary)
             .padding(.horizontal, DS.md)
             .padding(.vertical, 6)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.04, green: 0.52, blue: 1.0),
-                                Color(red: 0.00, green: 0.42, blue: 0.94),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-            )
+            .background {
+                ZStack {
+                    if #available(macOS 26.0, *) {
+                        Color.clear.glassEffect(.regular.interactive(), in: .capsule)
+                    } else {
+                        Capsule(style: .continuous).fill(.thinMaterial)
+                    }
+                    Capsule(style: .continuous)
+                        .fill(Color(red: 0.0, green: 0.48, blue: 1.0).opacity(scheme == .dark ? 0.14 : 0.08))
+                }
+            }
             .overlay(
                 Capsule(style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
+                    .strokeBorder(
+                        Color(red: 0.0, green: 0.48, blue: 1.0).opacity(scheme == .dark ? 0.34 : 0.24),
+                        lineWidth: 0.8
+                    )
             )
-            .shadow(color: Color(red: 0.0, green: 0.45, blue: 1.0).opacity(0.32), radius: 6, y: 2)
             .contentShape(Capsule(style: .continuous))
             .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
             .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
@@ -1227,14 +1231,16 @@ struct MenuBarLiquidCardView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "arrow.down.to.line")
-                                .font(.system(size: 10, weight: .bold))
-                            Text(store.applyingUpdate ? "更新中..." : "有新版本 v\(store.latestVersion)")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.0, green: 0.48, blue: 1.0))
+                            Text(store.applyingUpdate ? "更新中..." : "更新 v\(store.latestVersion)")
+                                .foregroundStyle(Color.primary)
                         }
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.white)
+                        .font(.system(size: 11, weight: .medium))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(Color(red: 0.04, green: 0.52, blue: 1.0)))
+                        .background(Capsule().fill(Color(red: 0.0, green: 0.48, blue: 1.0).opacity(0.10)))
+                        .overlay(Capsule().strokeBorder(Color(red: 0.0, green: 0.48, blue: 1.0).opacity(0.24), lineWidth: 0.7))
                     }
                     .buttonStyle(.plain)
                     .disabled(store.applyingUpdate)
@@ -1342,7 +1348,7 @@ struct MainAppWindowView: View {
                         selection: $selectedTab,
                         label: { $0.rawValue }
                     )
-                    .frame(width: 248)
+                    .frame(width: 276)
 
                     Spacer()
 
@@ -1390,44 +1396,6 @@ struct MainAppWindowView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: DS.xl) {
-                        if store.hasUpdate {
-                            FrostedCard(cornerRadius: DS.rCard, padding: DS.md, liquid: true) {
-                                HStack(spacing: DS.md) {
-                                    Image(systemName: "arrow.down.circle.fill")
-                                        .font(.system(size: 18))
-                                        .foregroundStyle(Color.green.opacity(0.9))
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("发现新版本 v\(store.latestVersion)（当前 v\(store.currentVersion)）")
-                                            .font(.system(size: 13, weight: .semibold))
-                                        if !store.updateReleaseNotes.isEmpty {
-                                            Text(store.updateReleaseNotes)
-                                                .font(.system(size: 11.5))
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Spacer()
-                                    if !store.updateReleaseUrl.isEmpty {
-                                        Button("详情 ↗") { store.openURL(store.updateReleaseUrl) }
-                                            .buttonStyle(.plain)
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Button {
-                                        store.applyUpdate()
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Image(systemName: "arrow.down.to.line")
-                                                .font(.system(size: 11, weight: .bold))
-                                            Text(store.applyingUpdate ? "正在更新..." : "有新版本 · 立即更新")
-                                        }
-                                    }
-                                    .buttonStyle(AppleBlueUpdateButtonStyle())
-                                    .disabled(store.applyingUpdate)
-                                }
-                            }
-                        }
-
                         switch selectedTab {
                         case .setup:
                             progressiveSetupView
@@ -1438,19 +1406,17 @@ struct MainAppWindowView: View {
                         }
                     }
                     .padding(.horizontal, DS.xxl)
-                    .padding(.vertical, DS.xl)
+                    .padding(.top, DS.xl)
+                    .padding(.bottom, DS.md)
                     .frame(maxWidth: 720, alignment: .leading)
                     .frame(maxWidth: .infinity)
                 }
                 .scrollContentBackground(.hidden)
 
-                Divider().opacity(0.16)
-
-                // Always-visible Bottom Status & Update Bar
-                HStack(spacing: DS.md) {
-                    Text("Mac Remote MCP · v\(store.currentVersion)")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                HStack {
+                    Text("v\(store.currentVersion)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.tertiary)
                     Spacer()
                     if store.hasUpdate {
                         Button {
@@ -1458,8 +1424,9 @@ struct MainAppWindowView: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "arrow.down.to.line")
-                                    .font(.system(size: 11, weight: .bold))
-                                Text(store.applyingUpdate ? "正在后台更新..." : "有新版本 v\(store.latestVersion)")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Color(red: 0.0, green: 0.48, blue: 1.0))
+                                Text(store.applyingUpdate ? "更新中..." : "更新 v\(store.latestVersion)")
                             }
                         }
                         .buttonStyle(AppleBlueUpdateButtonStyle())
@@ -1468,18 +1435,14 @@ struct MainAppWindowView: View {
                         Button {
                             store.checkForUpdates(silent: false)
                         } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(store.checkingUpdate ? "检查中..." : "检查更新")
-                            }
+                            Text(store.checkingUpdate ? "检查中" : "检查更新")
                         }
                         .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
                         .disabled(store.checkingUpdate)
                     }
                 }
                 .padding(.horizontal, DS.xl)
-                .padding(.vertical, 10)
+                .padding(.bottom, DS.md)
             }
 
             if let msg = store.toastMessage {
@@ -2492,7 +2455,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
 
         let visibleH = NSScreen.main?.visibleFrame.height ?? 900
-        let defaultHeight = min(760, max(680, visibleH - 60))
+        let defaultHeight = min(790, max(700, visibleH - 60))
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 780, height: defaultHeight),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
