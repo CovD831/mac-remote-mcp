@@ -41,7 +41,24 @@ App 第一次打开就是配置向导，照着顺序点，不用碰终端：
 
 **3. 回到 Gemini，开始使唤它**
 
-连上之后 Gemini 多了 17 个工具：读写文件、搜文件、跑 Shell 和 AppleScript、截屏、看窗口、模拟点击、发通知、读写剪贴板等等。直接用说话的方式交代任务就行。
+连上之后 Gemini 多了 24 个工具：读写和搜索文件、跑 Shell 和 AppleScript、截屏、看窗口、模拟点击、发通知、读写剪贴板等等。直接用说话的方式交代任务就行。
+
+## 两种用法
+
+**1. 网页端当入口，在外面使唤家里的 Mac**
+
+在手机或任何电脑上打开 Gemini 网页版交代任务，任务排进本地队列，Mac 自己领活、执行、交结果。人不在电脑前，也能改本地文件、跑本地命令。
+
+**2. 本地 Antigravity 当入口，借网页端的 Gemini 干活**
+
+在本地 Antigravity 里写好任务，配套的 skill 会把它委派给网页版 Gemini：网页端负责想和写，本地负责执行落地。装法一条命令：`npm run install:skill`。
+
+两种用法靠两样东西打通：
+
+- **Gmail 唤醒**：配上 Gmail 应用专用密码，本地有新任务时自动发一封触发邮件，把网页端的会话唤起来接活，不用手动去戳
+- **Google Drive 中转**：任务和结果可以经 Google 文档 / 云盘流转，大文件走云盘传，也顺带是一份备份
+
+另外还有：项目上下文和交接记录能存下来，换个会话也能续上次的进度；Mac 上的图片、文件能生成临时链接发给 Gemini 看，看完自动过期。
 
 ## 安全这块
 
@@ -58,6 +75,7 @@ App 第一次打开就是配置向导，照着顺序点，不用碰终端：
 
 ```bash
 npm run setup              # 一键部署
+npm run update             # 更新到最新版
 npm run mode -- turbo      # 切模式：strict | auto | turbo | pause | resume
 npm run service:restart    # 重启后台服务
 npm run service:uninstall  # 卸载开机自启
