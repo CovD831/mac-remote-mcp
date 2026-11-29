@@ -22,6 +22,18 @@ echo "[$(date '+%Y-%m-%d %H:%M:%S')] 开始更新 Mac Remote MCP (repo: ${REPO})
 echo "=================================================="
 
 cd "$PROJECT_DIR"
+# Inherit macOS system proxy if HTTP_PROXY/HTTPS_PROXY are not already set
+if [[ -z "${HTTPS_PROXY:-}" && -z "${https_proxy:-}" ]] && command -v scutil >/dev/null 2>&1; then
+  PROXY_INFO="$(scutil --proxy 2>/dev/null || true)"
+  HTTPS_EN="$(echo "$PROXY_INFO" | awk '/HTTPSEnable/{print $3; exit}')"
+  HTTPS_HOST="$(echo "$PROXY_INFO" | awk '/HTTPSProxy/{print $3; exit}')"
+  HTTPS_PORT="$(echo "$PROXY_INFO" | awk '/HTTPSPort/{print $3; exit}')"
+  if [[ "$HTTPS_EN" == "1" && -n "$HTTPS_HOST" && -n "$HTTPS_PORT" ]]; then
+    export HTTPS_PROXY="http://${HTTPS_HOST}:${HTTPS_PORT}"
+    export HTTP_PROXY="http://${HTTPS_HOST}:${HTTPS_PORT}"
+  fi
+fi
+
 OLD_LOCK_HASH="$(shasum package-lock.json 2>/dev/null | awk '{print $1}' || true)"
 
 if [[ -d "${PROJECT_DIR}/.git" ]] && command -v git >/dev/null 2>&1; then

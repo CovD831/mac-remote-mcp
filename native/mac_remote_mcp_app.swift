@@ -340,6 +340,65 @@ struct CopyPillButton: View {
     }
 }
 
+/// URLSession delegate that captures 302 Location headers without following redirects (for GitHub releases/latest).
+final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+/// Highlighted Blue Pill Button for Update CTA (with crisp download icon).
+struct AppleBlueUpdateButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, DS.md)
+            .padding(.vertical, 6)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.04, green: 0.52, blue: 1.0),
+                                Color(red: 0.00, green: 0.42, blue: 0.94),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
+            )
+            .shadow(color: Color(red: 0.0, green: 0.45, blue: 1.0).opacity(0.32), radius: 6, y: 2)
+            .contentShape(Capsule(style: .continuous))
+            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
+func compareSemver(_ a: String, _ b: String) -> Int {
+    let pa = a.replacingOccurrences(of: "^v", with: "", options: [.regularExpression, .caseInsensitive])
+        .split(separator: ".").map { Int($0) ?? 0 }
+    let pb = b.replacingOccurrences(of: "^v", with: "", options: [.regularExpression, .caseInsensitive])
+        .split(separator: ".").map { Int($0) ?? 0 }
+    let count = max(pa.count, pb.count)
+    for i in 0..<count {
+        let va = i < pa.count ? pa[i] : 0
+        let vb = i < pb.count ? pb[i] : 0
+        if va != vb { return va - vb }
+    }
+    return 0
+}
+
 func detectScreenRecordingLive() -> Bool {
     if CGPreflightScreenCaptureAccess() { return true }
     // On macOS 15/26, CGPreflightScreenCaptureAccess() misreports false for ad-hoc signed apps even after granting.
@@ -874,46 +933,108 @@ final class MCPStore: ObservableObject {
         if let u = URL(string: raw) { NSWorkspace.shared.open(u) }
     }
 
+    private func readLocalRepoAndVersion() -> (repo: String, version: String) {
+        let root = (Bundle.main.object(forInfoDictionaryKey: "MacRemoteMCPProjectRoot") as? String)
+            ?? (NSHomeDirectory() + "/Documents/flow/mac-remote-mcp")
+        let pkgPath = root + "/package.json"
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: pkgPath)),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let ver = ((json["version"] as? String) ?? "1.0.0")
+                .replacingOccurrences(of: "^v", with: "", options: [.regularExpression, .caseInsensitive])
+            var repo = "CovD831/mac-remote-mcp"
+            if let r = json["repository"] as? String, !r.isEmpty {
+                repo = r
+            } else if let rObj = json["repository"] as? [String: Any], let u = rObj["url"] as? String, !u.isEmpty {
+                repo = u
+            }
+            repo = repo
+                .replacingOccurrences(of: "^https?://github\\.com/", with: "", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: "\\.git$", with: "", options: [.regularExpression, .caseInsensitive])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (repo.isEmpty ? "CovD831/mac-remote-mcp" : repo, ver)
+        }
+        return ("CovD831/mac-remote-mcp", "1.0.0")
+    }
+
+    /// Checks GitHub directly via native URLSession (automatically respects macOS System Proxy and avoids GitHub API 403 rate limits).
     func checkForUpdates(silent: Bool = false) {
-        guard !checkingUpdate, let url = URL(string: "\(adminBase)/api/update/check") else { return }
+        guard !checkingUpdate else { return }
         checkingUpdate = true
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 8.0
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+        let info = readLocalRepoAndVersion()
+        currentVersion = info.version
+        let repo = info.repo
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let noRedirDelegate = NoRedirectDelegate()
+            let noRedirSession = URLSession(configuration: .ephemeral, delegate: noRedirDelegate, delegateQueue: nil)
+            defer { noRedirSession.invalidateAndCancel() }
+
+            var foundVersion: String? = nil
+            var foundUrl = "https://github.com/\(repo)/releases"
+
+            // 1. Check https://github.com/<repo>/releases/latest redirect (zero API rate limit, uses system proxy)
+            if let relUrl = URL(string: "https://github.com/\(repo)/releases/latest") {
+                let sem = DispatchSemaphore(value: 0)
+                var req = URLRequest(url: relUrl)
+                req.httpMethod = "HEAD"
+                req.timeoutInterval = 7.0
+                req.setValue("mac-remote-mcp-updater", forHTTPHeaderField: "User-Agent")
+                noRedirSession.dataTask(with: req) { _, resp, _ in
+                    if let http = resp as? HTTPURLResponse,
+                       let loc = http.value(forHTTPHeaderField: "Location") ?? http.value(forHTTPHeaderField: "location"),
+                       let range = loc.range(of: "/releases/tag/") {
+                        let rawTag = String(loc[range.upperBound...]).split(separator: "?").first.map(String.init) ?? ""
+                        let cleaned = rawTag.removingPercentEncoding ?? rawTag
+                        if !cleaned.isEmpty {
+                            foundVersion = cleaned.replacingOccurrences(of: "^v", with: "", options: [.regularExpression, .caseInsensitive])
+                            foundUrl = loc.hasPrefix("http") ? loc : "https://github.com\(loc)"
+                        }
+                    }
+                    sem.signal()
+                }.resume()
+                _ = sem.wait(timeout: .now() + 8.0)
+            }
+
+            // 2. Fallback to raw package.json on main branch (zero API rate limit)
+            if foundVersion == nil, let pkgUrl = URL(string: "https://raw.githubusercontent.com/\(repo)/main/package.json") {
+                let sem = DispatchSemaphore(value: 0)
+                var req = URLRequest(url: pkgUrl)
+                req.timeoutInterval = 7.0
+                req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                req.setValue("mac-remote-mcp-updater", forHTTPHeaderField: "User-Agent")
+                URLSession.shared.dataTask(with: req) { data, resp, _ in
+                    if let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                       let data,
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let v = json["version"] as? String, !v.isEmpty {
+                        foundVersion = v.replacingOccurrences(of: "^v", with: "", options: [.regularExpression, .caseInsensitive])
+                        foundUrl = "https://github.com/\(repo)"
+                    }
+                    sem.signal()
+                }.resume()
+                _ = sem.wait(timeout: .now() + 8.0)
+            }
+
             DispatchQueue.main.async {
-                guard let self else { return }
                 self.checkingUpdate = false
-                guard err == nil,
-                      let data,
-                      let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    if !silent { self.showToast("检查更新失败，请稍后重试") }
+                guard let latest = foundVersion else {
+                    if !silent { self.showToast("无法连接 GitHub 仓库 \(repo)，请检查网络") }
                     return
                 }
-                if let cur = json["currentVersion"] as? String, !cur.isEmpty {
-                    self.currentVersion = cur
-                }
-                let ok = (json["ok"] as? Bool) ?? false
-                if !ok {
-                    if !silent { self.showToast((json["error"] as? String) ?? "无法连接 GitHub 检查更新") }
-                    return
-                }
-                let latest = (json["latestVersion"] as? String) ?? self.currentVersion
-                let commit = (json["latestCommit"] as? String) ?? ""
-                let hasUp = (json["hasUpdate"] as? Bool) ?? false
-                self.latestVersion = latest.isEmpty ? commit : latest
+                let hasUp = compareSemver(latest, self.currentVersion) > 0
+                self.latestVersion = latest
                 self.hasUpdate = hasUp
-                self.updateReleaseNotes = (json["releaseNotes"] as? String) ?? ""
-                self.updateReleaseUrl = (json["releaseUrl"] as? String) ?? ""
+                self.updateReleaseUrl = foundUrl
                 if !silent {
                     if hasUp {
-                        self.showToast("发现新版本 v\(self.latestVersion)，可点击一键更新")
+                        self.showToast("发现新版本 v\(latest)，点击蓝色按钮即可一键更新")
                     } else {
                         self.showToast("当前已是最新版本（v\(self.currentVersion)）")
                     }
                 }
             }
-        }.resume()
+        }
     }
 
     func applyUpdate() {
@@ -1105,11 +1226,15 @@ struct MenuBarLiquidCardView: View {
                         store.applyUpdate()
                     } label: {
                         HStack(spacing: 4) {
-                            Circle().fill(Color.green.opacity(0.9)).frame(width: 5, height: 5)
-                            Text(store.applyingUpdate ? "更新中..." : "更新 v\(store.latestVersion)")
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(store.applyingUpdate ? "更新中..." : "有新版本 v\(store.latestVersion)")
                         }
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color(red: 0.04, green: 0.52, blue: 1.0)))
                     }
                     .buttonStyle(.plain)
                     .disabled(store.applyingUpdate)
@@ -1291,9 +1416,13 @@ struct MainAppWindowView: View {
                                     Button {
                                         store.applyUpdate()
                                     } label: {
-                                        Text(store.applyingUpdate ? "正在更新..." : "一键更新")
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "arrow.down.to.line")
+                                                .font(.system(size: 11, weight: .bold))
+                                            Text(store.applyingUpdate ? "正在更新..." : "有新版本 · 立即更新")
+                                        }
                                     }
-                                    .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+                                    .buttonStyle(AppleBlueUpdateButtonStyle())
                                     .disabled(store.applyingUpdate)
                                 }
                             }
@@ -1323,28 +1452,31 @@ struct MainAppWindowView: View {
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button {
-                        if store.hasUpdate {
+                    if store.hasUpdate {
+                        Button {
                             store.applyUpdate()
-                        } else {
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down.to.line")
+                                    .font(.system(size: 11, weight: .bold))
+                                Text(store.applyingUpdate ? "正在后台更新..." : "有新版本 v\(store.latestVersion)")
+                            }
+                        }
+                        .buttonStyle(AppleBlueUpdateButtonStyle())
+                        .disabled(store.applyingUpdate)
+                    } else {
+                        Button {
                             store.checkForUpdates(silent: false)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(store.checkingUpdate ? "检查中..." : "检查更新")
+                            }
                         }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: store.hasUpdate ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(store.hasUpdate ? Color.green : Color.primary)
-                            Text(
-                                store.applyingUpdate
-                                    ? "正在后台更新..."
-                                    : (store.checkingUpdate
-                                        ? "检查中..."
-                                        : (store.hasUpdate ? "一键更新 v\(store.latestVersion)" : "检查更新"))
-                            )
-                        }
+                        .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                        .disabled(store.checkingUpdate)
                     }
-                    .buttonStyle(AppleGlassButtonStyle(primary: store.hasUpdate, compact: true))
-                    .disabled(store.checkingUpdate || store.applyingUpdate)
                 }
                 .padding(.horizontal, DS.xl)
                 .padding(.vertical, 10)
@@ -1716,28 +1848,6 @@ struct MainAppWindowView: View {
                     }
 
                     HStack {
-                        Button {
-                            if store.hasUpdate {
-                                store.applyUpdate()
-                            } else {
-                                store.checkForUpdates(silent: false)
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: store.hasUpdate ? "arrow.down.circle" : "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(
-                                    store.applyingUpdate
-                                        ? "正在后台更新..."
-                                        : (store.checkingUpdate
-                                            ? "正在检查更新..."
-                                            : (store.hasUpdate ? "一键更新至 v\(store.latestVersion)" : "检查更新（v\(store.currentVersion)）"))
-                                )
-                            }
-                        }
-                        .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
-                        .disabled(store.checkingUpdate || store.applyingUpdate)
-
                         Spacer()
                         Button("完成并收起至右上角状态栏", action: onMinimizeToMenuBar)
                             .buttonStyle(AppleGlassButtonStyle(primary: true, compact: false))
