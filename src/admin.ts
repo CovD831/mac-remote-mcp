@@ -557,88 +557,100 @@ ${progArgsXml}
     };
 
     try {
-      // 1. Check latest GitHub Release first
-      const relResp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-        headers,
-        signal: AbortSignal.timeout(6000),
-      });
-      if (relResp.ok) {
-        const rel = (await relResp.json()) as {
-          tag_name?: string;
-          name?: string;
-          body?: string;
-          html_url?: string;
-        };
-        const latestVersion = (rel.tag_name || "").replace(/^v/i, "") || currentVersion;
-        const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
-        res.json({
-          ok: true,
-          repo,
-          source: "release",
-          currentVersion,
-          latestVersion,
-          currentCommit,
-          latestCommit: "",
-          hasUpdate,
-          releaseNotes: (rel.body || rel.name || "").slice(0, 400),
-          releaseUrl: rel.html_url || `https://github.com/${repo}/releases`,
+      // 1. Check latest GitHub Release via HTML redirect first (immune to api.github.com 60/hr 403 rate limit)
+      let latestVersion = "";
+      let releaseUrl = `https://github.com/${repo}`;
+      let releaseNotes = "";
+      let source: "release" | "main" = "main";
+
+      try {
+        const redir = await fetch(`https://github.com/${repo}/releases/latest`, {
+          headers: { "User-Agent": "mac-remote-mcp-updater" },
+          redirect: "manual",
+          signal: AbortSignal.timeout(6000),
         });
-        return;
+        const loc = redir.headers.get("location") || "";
+        const tagMatch = loc.match(/\/releases\/tag\/([^/?#]+)/i);
+        if (tagMatch?.[1]) {
+          latestVersion = decodeURIComponent(tagMatch[1]).replace(/^v/i, "");
+          releaseUrl = loc.startsWith("http") ? loc : `https://github.com${loc}`;
+          source = "release";
+        }
+      } catch {
+        // ignore and fall back to raw package.json
       }
 
-      // 2. Fall back to main branch latest commit + remote package.json
-      const [commitResp, pkgResp] = await Promise.all([
-        fetch(`https://api.github.com/repos/${repo}/commits/main`, {
-          headers,
-          signal: AbortSignal.timeout(6000),
-        }),
-        fetch(`https://raw.githubusercontent.com/${repo}/main/package.json`, {
+      // 2. Also fetch raw package.json from main branch (no GitHub API rate limit)
+      let rawPkgVersion = "";
+      try {
+        const pkgResp = await fetch(`https://raw.githubusercontent.com/${repo}/main/package.json`, {
           headers: { "User-Agent": "mac-remote-mcp-updater" },
           signal: AbortSignal.timeout(6000),
-        }).catch(() => null),
-      ]);
+        });
+        if (pkgResp.ok) {
+          const remotePkg = (await pkgResp.json()) as { version?: string };
+          if (remotePkg.version) {
+            rawPkgVersion = remotePkg.version.replace(/^v/i, "");
+          }
+        }
+      } catch {
+        // ignore
+      }
 
-      if (!commitResp.ok) {
+      // 3. Optional best-effort commit check via GitHub API (ignored gracefully if 403 rate-limited)
+      let latestCommit = "";
+      try {
+        const commitResp = await fetch(`https://api.github.com/repos/${repo}/commits/main`, {
+          headers,
+          signal: AbortSignal.timeout(4500),
+        });
+        if (commitResp.ok) {
+          const commitData = (await commitResp.json()) as {
+            sha?: string;
+            html_url?: string;
+            commit?: { message?: string };
+          };
+          latestCommit = (commitData.sha || "").slice(0, 7);
+          if (!releaseNotes && commitData.commit?.message) {
+            releaseNotes = commitData.commit.message.split("\n")[0].slice(0, 140);
+          }
+          if (source === "main" && commitData.html_url) {
+            releaseUrl = commitData.html_url;
+          }
+        }
+      } catch {
+        // ignore API rate limit
+      }
+
+      if (!latestVersion && rawPkgVersion) {
+        latestVersion = rawPkgVersion;
+      }
+      if (!latestVersion && !latestCommit) {
         res.json({
           ok: false,
           repo,
           currentVersion,
-          error: `无法访问 GitHub 仓库 ${repo}（HTTP ${commitResp.status}）`,
+          error: `暂时无法连接 GitHub 仓库 ${repo}，请检查网络后重试`,
         });
         return;
       }
 
-      const commitData = (await commitResp.json()) as {
-        sha?: string;
-        html_url?: string;
-        commit?: { message?: string };
-      };
-      const latestCommit = (commitData.sha || "").slice(0, 7);
-      let latestVersion = currentVersion;
-      if (pkgResp && pkgResp.ok) {
-        try {
-          const remotePkg = (await pkgResp.json()) as { version?: string };
-          if (remotePkg.version) latestVersion = remotePkg.version.replace(/^v/i, "");
-        } catch {
-          // ignore
-        }
-      }
-      const versionNewer = compareSemver(latestVersion, currentVersion) > 0;
+      const effectiveLatest = latestVersion || currentVersion;
+      const versionNewer = compareSemver(effectiveLatest, currentVersion) > 0;
       const commitNewer = Boolean(currentCommit && latestCommit && currentCommit !== latestCommit);
       const hasUpdate = versionNewer || commitNewer;
-      const firstLine = (commitData.commit?.message || "").split("\n")[0].slice(0, 140);
 
       res.json({
         ok: true,
         repo,
-        source: "main",
+        source,
         currentVersion,
-        latestVersion,
+        latestVersion: effectiveLatest,
         currentCommit,
         latestCommit,
         hasUpdate,
-        releaseNotes: firstLine,
-        releaseUrl: commitData.html_url || `https://github.com/${repo}`,
+        releaseNotes,
+        releaseUrl,
       });
     } catch (err) {
       res.json({

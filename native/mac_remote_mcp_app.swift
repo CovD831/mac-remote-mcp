@@ -1314,6 +1314,40 @@ struct MainAppWindowView: View {
                     .frame(maxWidth: .infinity)
                 }
                 .scrollContentBackground(.hidden)
+
+                Divider().opacity(0.16)
+
+                // Always-visible Bottom Status & Update Bar
+                HStack(spacing: DS.md) {
+                    Text("Mac Remote MCP · v\(store.currentVersion)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        if store.hasUpdate {
+                            store.applyUpdate()
+                        } else {
+                            store.checkForUpdates(silent: false)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: store.hasUpdate ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(store.hasUpdate ? Color.green : Color.primary)
+                            Text(
+                                store.applyingUpdate
+                                    ? "正在后台更新..."
+                                    : (store.checkingUpdate
+                                        ? "检查中..."
+                                        : (store.hasUpdate ? "一键更新 v\(store.latestVersion)" : "检查更新"))
+                            )
+                        }
+                    }
+                    .buttonStyle(AppleGlassButtonStyle(primary: store.hasUpdate, compact: true))
+                    .disabled(store.checkingUpdate || store.applyingUpdate)
+                }
+                .padding(.horizontal, DS.xl)
+                .padding(.vertical, 10)
             }
 
             if let msg = store.toastMessage {
