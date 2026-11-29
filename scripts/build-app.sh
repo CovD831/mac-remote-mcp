@@ -211,6 +211,9 @@ CNF
         -T /usr/bin/codesign \
         -A >/dev/null 2>&1; then
         SIGN_IDENTITY="$DEFAULT_LOCAL_CERT"
+        # One-time cleanup of legacy ad-hoc TCC records when migrating to the fixed certificate
+        tccutil reset Accessibility com.mac-remote-mcp.app >/dev/null 2>&1 || true
+        tccutil reset ScreenCapture com.mac-remote-mcp.app >/dev/null 2>&1 || true
       fi
     fi
     rm -rf "$CERT_TMP"
