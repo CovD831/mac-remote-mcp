@@ -87,6 +87,11 @@ if [[ "$RELAUNCH" == "true" ]]; then
 fi
 npm run build:app
 
+if [[ -d "${HOME}/.gemini/config/plugins" ]]; then
+  echo "▸ 正在同步 Antigravity 伴生插件..."
+  npm run install:plugin || true
+fi
+
 echo "▸ 正在重启后台 LaunchAgent 服务..."
 bash "${PROJECT_DIR}/scripts/install-launchagents.sh" --auto-stop
 

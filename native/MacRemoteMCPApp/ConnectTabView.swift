@@ -74,10 +74,14 @@ struct ConnectTabView: View {
             }
         }
         .onAppear {
+            restoreDrafts()
             syncDomainFromState()
             if !userSelectedStep {
                 expandedStep = connection.firstIncompleteStep
             }
+        }
+        .onDisappear {
+            saveDrafts()
         }
         .onChange(of: connection.tunnelDomain) {
             syncDomainFromState()
@@ -346,6 +350,26 @@ struct ConnectTabView: View {
     }
 
     // MARK: - Helpers
+
+    private func restoreDrafts() {
+        selectedProvider = store.drafts.connectProvider
+        domainInput = store.drafts.connectDomain
+        tokenInput = store.drafts.connectToken
+        syncedDomainOnce = store.drafts.connectSyncedDomainOnce
+        userSelectedStep = store.drafts.connectUserSelectedStep
+        if store.drafts.connectUserSelectedStep {
+            expandedStep = store.drafts.connectExpandedStep
+        }
+    }
+
+    private func saveDrafts() {
+        store.drafts.connectProvider = selectedProvider
+        store.drafts.connectDomain = domainInput
+        store.drafts.connectToken = tokenInput
+        store.drafts.connectSyncedDomainOnce = syncedDomainOnce
+        store.drafts.connectUserSelectedStep = userSelectedStep
+        store.drafts.connectExpandedStep = expandedStep
+    }
 
     private func syncDomainFromState() {
         if !syncedDomainOnce && !connection.tunnelDomain.isEmpty {

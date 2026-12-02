@@ -69,7 +69,13 @@ struct BridgeTabView: View {
 
             workspacesSection
         }
-        .onAppear { syncNotifyDraftsOnce() }
+        .onAppear {
+            restoreDrafts()
+            syncNotifyDraftsOnce()
+        }
+        .onDisappear {
+            saveDrafts()
+        }
         .onChange(of: collab.queueNotifyGmail) {
             if draftNotifyGmail.isEmpty && !collab.queueNotifyGmail.isEmpty {
                 draftNotifyGmail = collab.queueNotifyGmail
@@ -823,6 +829,32 @@ struct BridgeTabView: View {
     }
 
     // MARK: - Helpers
+
+    private func restoreDrafts() {
+        collabConfigExpanded = store.drafts.bridgeCollabExpanded
+        showNotifyAdvanced = store.drafts.bridgeShowNotifyAdvanced
+        syncedNotifyOnce = store.drafts.bridgeSyncedNotifyOnce
+        if store.drafts.bridgeSyncedNotifyOnce {
+            draftNotifyEnabled = store.drafts.bridgeNotifyEnabled
+            draftNotifyGmail = store.drafts.bridgeNotifyGmail
+            draftNotifyPass = store.drafts.bridgeNotifyPass
+            draftNotifyRecipient = store.drafts.bridgeNotifyRecipient
+            draftNotifySmtpHost = store.drafts.bridgeNotifySmtpHost
+            draftNotifySmtpPort = store.drafts.bridgeNotifySmtpPort
+        }
+    }
+
+    private func saveDrafts() {
+        store.drafts.bridgeCollabExpanded = collabConfigExpanded
+        store.drafts.bridgeShowNotifyAdvanced = showNotifyAdvanced
+        store.drafts.bridgeSyncedNotifyOnce = syncedNotifyOnce
+        store.drafts.bridgeNotifyEnabled = draftNotifyEnabled
+        store.drafts.bridgeNotifyGmail = draftNotifyGmail
+        store.drafts.bridgeNotifyPass = draftNotifyPass
+        store.drafts.bridgeNotifyRecipient = draftNotifyRecipient
+        store.drafts.bridgeNotifySmtpHost = draftNotifySmtpHost
+        store.drafts.bridgeNotifySmtpPort = draftNotifySmtpPort
+    }
 
     private func syncNotifyDraftsOnce() {
         if !syncedNotifyOnce {

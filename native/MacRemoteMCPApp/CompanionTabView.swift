@@ -31,6 +31,22 @@ struct CompanionTabView: View {
                 telemetryCard(tel)
             }
         }
+        .onAppear {
+            addProviderExpanded = store.drafts.companionAddProviderExpanded
+            newProvKind = store.drafts.companionNewProvKind
+            newProvName = store.drafts.companionNewProvName
+            newProvUrl = store.drafts.companionNewProvUrl
+            newProvModels = store.drafts.companionNewProvModels
+            transcriptSearchQuery = store.drafts.companionSearchQuery
+        }
+        .onDisappear {
+            store.drafts.companionAddProviderExpanded = addProviderExpanded
+            store.drafts.companionNewProvKind = newProvKind
+            store.drafts.companionNewProvName = newProvName
+            store.drafts.companionNewProvUrl = newProvUrl
+            store.drafts.companionNewProvModels = newProvModels
+            store.drafts.companionSearchQuery = transcriptSearchQuery
+        }
     }
 
     // MARK: - 1. Native Antigravity Companion Plugin Bundle
@@ -469,6 +485,11 @@ struct CompanionTabView: View {
                         .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
                 }
 
+                if let live = tel.liveSession {
+                    liveSessionBlock(live)
+                    Divider().opacity(0.18)
+                }
+
                 HStack(spacing: DS.xl) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("近 5 小时窗口").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -539,6 +560,99 @@ struct CompanionTabView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Live SQLite/Protobuf Telemetry Sub-Block
+
+    private func liveSessionBlock(_ live: LiveSessionTelemetryInfo) -> some View {
+        let pct = max(0, min(100, live.context.pct))
+        let warn = pct >= 85 || live.totals.cacheDropCount > 0
+
+        return VStack(alignment: .leading, spacing: DS.sm) {
+            HStack(spacing: DS.sm) {
+                Text("当前活跃会话（SQLite / Protobuf）")
+                    .font(.system(size: 12, weight: .semibold))
+                Text(live.modelName)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                if live.totals.cacheDropCount > 0 {
+                    Text("缓存骤降 ×\(live.totals.cacheDropCount)")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.orange)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(Color.orange.opacity(0.14)))
+                }
+                Spacer()
+                Text("\(formatCompactTok(live.context.usedTokens)) / \(formatCompactTok(live.context.maxTokens)) (\(Int(pct.rounded()))%)")
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(warn ? Color.orange : Color.primary)
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.10)).frame(height: 5)
+                    Capsule()
+                        .fill(pct >= 85 ? Color.orange : DS.accentBlue)
+                        .frame(width: max(6, geo.size.width * CGFloat(pct) / 100.0), height: 5)
+                }
+            }
+            .frame(height: 5)
+
+            HStack(spacing: DS.lg) {
+                Text("TTFT \(Int(live.latestTurn.ttftMs.rounded()))ms")
+                Text("生成 \(Int(live.latestTurn.tps.rounded())) tok/s")
+                Text("缓存命中 \(Int(live.latestTurn.cacheHitPct.rounded()))%")
+                Text("均值 \(String(format: "%.1f", live.totals.avgTps)) tok/s")
+                Spacer()
+            }
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(.secondary)
+
+            if !live.context.categories.isEmpty {
+                HStack(spacing: DS.xs) {
+                    ForEach(live.context.categories.prefix(4)) { cat in
+                        Text("\(cat.label) \(formatCompactTok(cat.tokens))")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6).padding(.vertical, 2.5)
+                            .background(Capsule().fill(Color.primary.opacity(0.05)))
+                    }
+                    Spacer()
+                }
+            }
+
+            if !live.perModel.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(live.perModel.prefix(3)) { m in
+                        HStack(spacing: DS.sm) {
+                            Text(m.modelName)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(m.requests)次 · 命中\(Int(m.cacheHitPct.rounded()))% · \(Int(m.avgTps.rounded())) tok/s")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.horizontal, DS.sm).padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.035)))
+            }
+        }
+        .padding(DS.md)
+        .background(RoundedRectangle(cornerRadius: DS.rInner, style: .continuous).fill(Color.primary.opacity(0.035)))
+    }
+
+    private func formatCompactTok(_ count: Int) -> String {
+        if count >= 1_000_000 {
+            return String(format: "%.1fM", Double(count) / 1_000_000.0)
+        }
+        if count >= 1_000 {
+            return "\(count / 1_000)k"
+        }
+        return "\(count)"
     }
 }
 

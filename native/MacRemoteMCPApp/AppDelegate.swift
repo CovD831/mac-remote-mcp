@@ -71,6 +71,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "视图")
+        for (idx, tab) in MainTab.allCases.enumerated() {
+            let item = NSMenuItem(title: tab.rawValue, action: #selector(switchTab(_:)), keyEquivalent: "\(idx + 1)")
+            item.tag = idx
+            item.target = self
+            viewMenu.addItem(item)
+        }
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
+
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "窗口")
         windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
@@ -78,6 +89,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mainMenu.addItem(windowMenuItem)
 
         NSApplication.shared.mainMenu = mainMenu
+    }
+
+    @objc private func switchTab(_ sender: NSMenuItem) {
+        let tabs = MainTab.allCases
+        guard sender.tag >= 0 && sender.tag < tabs.count else { return }
+        store.chrome.selectedTab = tabs[sender.tag]
+        if mainWindow?.isVisible != true {
+            openMainWindow()
+        }
     }
 
     @objc private func handleSystemDidWake(_ notification: Notification) {
@@ -115,7 +135,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func ensureBackendRunning(completion: @escaping () -> Void) {
-        guard let url = URL(string: "http://127.0.0.1:3848/api/health") else { completion(); return }
+        let port = resolveLocalAdminPort()
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/health") else { completion(); return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 1.0
         URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
@@ -123,11 +144,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 completion()
                 return
             }
-            self?.spawnLocalBackend(completion: completion)
+            self?.spawnLocalBackend(adminPort: port, completion: completion)
         }.resume()
     }
 
-    private func spawnLocalBackend(completion: @escaping () -> Void) {
+    private func spawnLocalBackend(adminPort: Int, completion: @escaping () -> Void) {
         let root = resolveProjectRoot()
         let entry = root + "/dist/index.js"
         guard FileManager.default.fileExists(atPath: entry) else { completion(); return }
@@ -152,7 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.global().async {
             for _ in 0..<16 {
                 Thread.sleep(forTimeInterval: 0.25)
-                if let u = URL(string: "http://127.0.0.1:3848/api/health"),
+                if let u = URL(string: "http://127.0.0.1:\(adminPort)/api/health"),
                    let _ = try? Data(contentsOf: u) {
                     break
                 }
@@ -211,6 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let hosting = NSHostingView(rootView: view)
         let size = NSSize(width: 288, height: 306)
         let panel = BorderlessGlassPanel(contentView: hosting, size: size, cornerRadius: DS.rOuter, draggable: false)
+        panel.onEscape = { [weak self] in self?.closeMenuPanel() }
         self.menuPanel = panel
         return panel
     }
@@ -224,6 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.probeTunnelStatus()
 
         let panel = ensureMenuPanel()
+        panel.resizeToFittingHeight(minHeight: 240, maxHeight: 380, anchorTop: false, animated: false)
         let size = panel.frame.size
         if let btn = statusItem.button, let btnWin = btn.window {
             let btnFrame = btnWin.frame
@@ -276,6 +299,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             cornerRadius: DS.rCard,
             draggable: true
         )
+        panel.onEscape = { [weak self] in
+            self?.hudPanel?.animateOut(slideOffset: 6, duration: 0.12)
+        }
         positionHudTopRight(panel)
         oldHud?.orderOut(nil)
         self.hudPanel = panel
@@ -294,6 +320,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             cornerRadius: DS.rCard,
             draggable: true
         )
+        panel.onEscape = { [weak self] in
+            self?.hudPanel?.animateOut(slideOffset: 6, duration: 0.12)
+        }
         positionHudTopRight(panel)
         self.hudPanel = panel
         panel.animateIn(slideOffset: 8, duration: 0.15, makeKey: false)
@@ -337,25 +366,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func ensureTaskHudVisible() {
         if let panel = taskHudPanel {
+            panel.resizeToFittingHeight(minHeight: 84, maxHeight: 340, anchorTop: true, animated: false)
             if !panel.isVisible {
                 positionHudTopRight(panel)
                 panel.animateIn(slideOffset: 8, duration: 0.15, makeKey: false)
             }
             return
         }
-        let view = LiveTaskHudView(store: store, insideNativeGlass: true) { [weak self] in
-            if let cur = self?.store.collab.queueTasks.first {
-                self?.taskHudDismissedId = cur.id
+        let view = LiveTaskHudView(
+            store: store,
+            insideNativeGlass: true,
+            onHeightChanged: { [weak self] in
+                self?.taskHudPanel?.resizeToFittingHeight(minHeight: 84, maxHeight: 340, anchorTop: true, animated: true)
+            },
+            onClose: { [weak self] in
+                if let cur = self?.store.collab.queueTasks.first {
+                    self?.taskHudDismissedId = cur.id
+                }
+                self?.taskHudPanel?.animateOut(slideOffset: 6, duration: 0.12)
             }
-            self?.taskHudPanel?.animateOut(slideOffset: 6, duration: 0.12)
-        }
+        )
         let hosting = NSHostingView(rootView: view)
         let panel = BorderlessGlassPanel(
             contentView: hosting,
-            size: NSSize(width: 316, height: 220),
+            size: NSSize(width: 316, height: 160),
             cornerRadius: DS.rCard,
             draggable: true
         )
+        panel.onEscape = { [weak self] in
+            self?.taskHudPanel?.animateOut(slideOffset: 6, duration: 0.12)
+        }
+        panel.resizeToFittingHeight(minHeight: 84, maxHeight: 340, anchorTop: false, animated: false)
         positionHudTopRight(panel)
         self.taskHudPanel = panel
         panel.animateIn(slideOffset: 8, duration: 0.15, makeKey: false)
@@ -411,8 +452,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         win.isReleasedWhenClosed = false
         win.delegate = self
         win.contentView = backdrop
-        win.setContentSize(initialSize)
-        win.center()
+        if !win.setFrameUsingName("MacRemoteMCPMainWindow") {
+            win.setContentSize(initialSize)
+            win.center()
+        }
+        win.setFrameAutosaveName("MacRemoteMCPMainWindow")
 
         self.mainWindow = win
         return win
@@ -420,6 +464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func openMainWindow() {
         let win = buildMainWindowIfNeeded()
+        store.setMainWindowVisible(true)
         mainWindowAnimGen &+= 1
         let expectedGen = mainWindowAnimGen
 
@@ -455,6 +500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func collapseMainWindowToMenuBar() {
         guard let win = mainWindow else { return }
+        store.setMainWindowVisible(false)
         guard win.isVisible else {
             NSApp.setActivationPolicy(.accessory)
             return

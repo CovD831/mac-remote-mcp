@@ -45,7 +45,15 @@ struct SecurityTabView: View {
 
             auditSection
         }
-        .onAppear { syncPolicyIfNeeded() }
+        .onAppear {
+            newRootInput = store.drafts.securityNewRoot
+            auditQuery = store.drafts.securityAuditQuery
+            syncPolicyIfNeeded()
+        }
+        .onDisappear {
+            store.drafts.securityNewRoot = newRootInput
+            store.drafts.securityAuditQuery = auditQuery
+        }
         .onChange(of: security.allowedRoots) {
             if !syncedPolicyOnce { syncPolicyIfNeeded() }
         }

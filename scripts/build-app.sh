@@ -224,6 +224,9 @@ fi
 SIGNED_STABLY="false"
 if [ -n "$SIGN_IDENTITY" ]; then
   if codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.mac-remote-mcp.app" "$APP_BUNDLE" >/dev/null 2>&1; then
+    if [ -f "${PROJECT_DIR}/bin/mac-gui-helper" ]; then
+      codesign --force --sign "$SIGN_IDENTITY" --identifier "com.mac-remote-mcp.gui-helper" "${PROJECT_DIR}/bin/mac-gui-helper" >/dev/null 2>&1 || true
+    fi
     echo "▸ 已使用固定证书签名: ${SIGN_IDENTITY}（后续更新保留系统权限）"
     SIGNED_STABLY="true"
   fi

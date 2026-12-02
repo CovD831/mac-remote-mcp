@@ -397,6 +397,65 @@ struct TelemetryAnomalyItem: Codable, Identifiable, Equatable {
     var timestamp: String
 }
 
+struct ContextCategoryItem: Codable, Identifiable, Equatable {
+    var label: String
+    var tokens: Int
+    var id: String { label }
+}
+
+struct LiveSessionContextInfo: Codable, Equatable {
+    var usedTokens: Int
+    var maxTokens: Int
+    var remainingTokens: Int
+    var pct: Double
+    var categories: [ContextCategoryItem]
+}
+
+struct LiveSessionTurnInfo: Codable, Equatable {
+    var inputTokens: Int
+    var cacheReadTokens: Int
+    var outputTokens: Int
+    var thinkingTokens: Int
+    var responseTokens: Int
+    var cacheHitPct: Double
+    var ttftMs: Double
+    var streamingMs: Double
+    var tps: Double
+}
+
+struct ModelUsageBreakdownItem: Codable, Identifiable, Equatable {
+    var modelName: String
+    var requests: Int
+    var inputTokens: Int
+    var cacheReadTokens: Int
+    var outputTokens: Int
+    var thinkingTokens: Int
+    var cacheHitPct: Double
+    var avgTps: Double
+    var id: String { modelName }
+}
+
+struct LiveSessionTotalsInfo: Codable, Equatable {
+    var requests: Int
+    var cacheHitPct: Double
+    var cacheDropCount: Int
+    var compactions: Int
+    var avgTps: Double
+    var peakTps: Double
+    var avgTtftMs: Double
+    var estimatedCostUsd: Double
+}
+
+struct LiveSessionTelemetryInfo: Codable, Equatable {
+    var source: String
+    var conversationId: String
+    var modelName: String
+    var context: LiveSessionContextInfo
+    var latestTurn: LiveSessionTurnInfo
+    var perModel: [ModelUsageBreakdownItem]
+    var totals: LiveSessionTotalsInfo
+}
+
 struct AntigravityTelemetryInfo: Codable, Equatable {
     var available: Bool
     var dataDir: String
@@ -405,6 +464,7 @@ struct AntigravityTelemetryInfo: Codable, Equatable {
     var windowWeekly: TelemetryWindowWeekly
     var heatmap12Weeks: [TelemetryHeatmapDayItem]
     var anomalies: [TelemetryAnomalyItem]
+    var liveSession: LiveSessionTelemetryInfo?
     var updatedAt: String
 }
 
@@ -450,6 +510,31 @@ struct AdminStateResponse: Codable {
 }
 
 // MARK: - Shared Helpers & Formatters
+
+func resolveLocalDataDir() -> String {
+    if let envDir = ProcessInfo.processInfo.environment["MAC_REMOTE_MCP_DATA_DIR"], !envDir.isEmpty {
+        return envDir
+    }
+    if let configured = Bundle.main.object(forInfoDictionaryKey: "MacRemoteMCPProjectRoot") as? String,
+       !configured.isEmpty {
+        return configured + "/data"
+    }
+    return NSHomeDirectory() + "/Documents/flow/mac-remote-mcp/data"
+}
+
+func resolveLocalAdminPort() -> Int {
+    if let rawEnv = ProcessInfo.processInfo.environment["MAC_REMOTE_MCP_ADMIN_PORT"],
+       let p = Int(rawEnv.trimmingCharacters(in: .whitespacesAndNewlines)), p > 0 {
+        return p
+    }
+    let cfgPath = resolveLocalDataDir() + "/config.json"
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: cfgPath)),
+       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let port = json["adminPort"] as? Int, port > 0 {
+        return port
+    }
+    return 3848
+}
 
 enum DateFormatters {
     private static let isoFractional: ISO8601DateFormatter = {

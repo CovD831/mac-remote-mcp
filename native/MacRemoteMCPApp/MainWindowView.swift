@@ -5,18 +5,18 @@ struct MainAppWindowView: View {
     var onShowHud: () -> Void
     var onMinimizeToMenuBar: () -> Void
 
-    @State private var selectedTab: MainTab
-
     init(
         store: MCPStore,
-        initialTab: MainTab = .connect,
+        initialTab: MainTab? = nil,
         onShowHud: @escaping () -> Void,
         onMinimizeToMenuBar: @escaping () -> Void
     ) {
         self.store = store
         self.onShowHud = onShowHud
         self.onMinimizeToMenuBar = onMinimizeToMenuBar
-        self._selectedTab = State(initialValue: initialTab)
+        if let initialTab {
+            store.chrome.selectedTab = initialTab
+        }
     }
 
     var body: some View {
@@ -24,7 +24,6 @@ struct MainAppWindowView: View {
             VStack(spacing: 0) {
                 MainWindowHeaderView(
                     chrome: store.chrome,
-                    selectedTab: $selectedTab,
                     onProbeOrReconnect: {
                         if store.chrome.tunnelStatus.isOffline && !store.connection.tunnelDomain.isEmpty {
                             store.restartTunnel()
@@ -37,23 +36,12 @@ struct MainAppWindowView: View {
 
                 Divider().opacity(0.18)
 
-                ScrollView {
-                    ZStack(alignment: .topLeading) {
-                        NativeScrollConfigurator()
-                            .frame(width: 0, height: 0)
-
-                        activeTabContent
-                            .id(selectedTab)
-                            .transition(.opacity)
-                    }
-                    .padding(.horizontal, DS.xxl)
-                    .padding(.top, DS.xl)
-                    .padding(.bottom, DS.md)
-                    .frame(maxWidth: 740, alignment: .leading)
-                    .frame(maxWidth: .infinity)
-                }
-                .scrollContentBackground(.hidden)
-                .animation(.easeOut(duration: 0.12), value: selectedTab)
+                ActiveTabRouterView(
+                    chrome: store.chrome,
+                    store: store,
+                    onShowHud: onShowHud,
+                    onMinimizeToMenuBar: onMinimizeToMenuBar
+                )
 
                 MainWindowFooterView(
                     chrome: store.chrome,
@@ -65,10 +53,37 @@ struct MainAppWindowView: View {
             MainToastOverlayView(chrome: store.chrome)
         }
     }
+}
+
+private struct ActiveTabRouterView: View {
+    @ObservedObject var chrome: ChromeState
+    let store: MCPStore
+    var onShowHud: () -> Void
+    var onMinimizeToMenuBar: () -> Void
+
+    var body: some View {
+        ScrollView {
+            ZStack(alignment: .topLeading) {
+                NativeScrollConfigurator()
+                    .frame(width: 0, height: 0)
+
+                tabContent
+                    .id(chrome.selectedTab)
+                    .transition(.opacity)
+            }
+            .padding(.horizontal, DS.xxl)
+            .padding(.top, DS.xl)
+            .padding(.bottom, DS.md)
+            .frame(maxWidth: 740, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollContentBackground(.hidden)
+        .animation(.easeOut(duration: 0.12), value: chrome.selectedTab)
+    }
 
     @ViewBuilder
-    private var activeTabContent: some View {
-        switch selectedTab {
+    private var tabContent: some View {
+        switch chrome.selectedTab {
         case .connect:
             ConnectTabView(
                 connection: store.connection,
@@ -81,7 +96,7 @@ struct MainAppWindowView: View {
                 collab: store.collab,
                 connection: store.connection,
                 store: store,
-                selectedTab: $selectedTab
+                selectedTab: $chrome.selectedTab
             )
         case .companion:
             CompanionTabView(
@@ -99,7 +114,6 @@ struct MainAppWindowView: View {
 
 private struct MainWindowHeaderView: View {
     @ObservedObject var chrome: ChromeState
-    @Binding var selectedTab: MainTab
     var onProbeOrReconnect: () -> Void
     var onTogglePause: () -> Void
 
@@ -121,7 +135,7 @@ private struct MainWindowHeaderView: View {
 
             LiquidSegmentBar(
                 options: MainTab.allCases,
-                selection: $selectedTab,
+                selection: $chrome.selectedTab,
                 label: { $0.rawValue }
             )
             .frame(width: 300)

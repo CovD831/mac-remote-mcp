@@ -10,6 +10,7 @@ final class BorderlessGlassPanel: NSPanel {
 
     private var animationGeneration: UInt64 = 0
     private let glassView: NSVisualEffectView
+    var onEscape: (() -> Void)?
 
     init(
         contentView hostingContent: NSView,
@@ -45,6 +46,52 @@ final class BorderlessGlassPanel: NSPanel {
         hostingContent.layer?.backgroundColor = NSColor.clear.cgColor
         effect.addSubview(hostingContent)
         self.contentView = effect
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            onEscape?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    func resizeToFittingHeight(
+        minHeight: CGFloat,
+        maxHeight: CGFloat,
+        anchorTop: Bool = false,
+        animated: Bool = false
+    ) {
+        guard let hosting = glassView.subviews.first else { return }
+        let width = frame.width
+        hosting.setFrameSize(NSSize(width: width, height: maxHeight))
+        hosting.layoutSubtreeIfNeeded()
+        let measured = ceil(hosting.fittingSize.height)
+        guard measured > 10 else {
+            hosting.frame = glassView.bounds
+            return
+        }
+        let targetH = min(maxHeight, max(minHeight, measured))
+        guard abs(targetH - frame.height) >= 1.0 else {
+            hosting.frame = glassView.bounds
+            return
+        }
+        let nextY = anchorTop ? (frame.maxY - targetH) : frame.origin.y
+        let nextFrame = NSRect(x: frame.origin.x, y: nextY, width: width, height: targetH)
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.animator().setFrame(nextFrame, display: true)
+            }
+        } else {
+            self.setFrame(nextFrame, display: true)
+            hosting.frame = glassView.bounds
+        }
     }
 
     func animateIn(slideOffset: CGFloat = 6, duration: TimeInterval = 0.14, makeKey: Bool = false) {
@@ -502,13 +549,20 @@ struct LiveTaskHudView: View {
     let store: MCPStore
     @ObservedObject var collab: CollabState
     var insideNativeGlass: Bool = true
+    var onHeightChanged: (() -> Void)? = nil
     var onClose: () -> Void
     @State private var expanded = false
 
-    init(store: MCPStore, insideNativeGlass: Bool = true, onClose: @escaping () -> Void) {
+    init(
+        store: MCPStore,
+        insideNativeGlass: Bool = true,
+        onHeightChanged: (() -> Void)? = nil,
+        onClose: @escaping () -> Void
+    ) {
         self.store = store
         self.collab = store.collab
         self.insideNativeGlass = insideNativeGlass
+        self.onHeightChanged = onHeightChanged
         self.onClose = onClose
     }
 
@@ -540,6 +594,7 @@ struct LiveTaskHudView: View {
                         .foregroundStyle(.secondary)
                     Button {
                         withAnimation(.easeOut(duration: 0.14)) { expanded.toggle() }
+                        DispatchQueue.main.async { onHeightChanged?() }
                     } label: {
                         Image(systemName: expanded ? "chevron.up" : "chevron.down")
                             .font(.system(size: 10, weight: .semibold))
@@ -599,6 +654,9 @@ struct LiveTaskHudView: View {
             .frame(width: 316)
             .background(LiquidGlassSurface(cornerRadius: DS.rCard, withBackdropTint: !insideNativeGlass))
             .clipShape(RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
+            .onChange(of: collab.queueTasks) {
+                DispatchQueue.main.async { onHeightChanged?() }
+            }
         }
     }
 }

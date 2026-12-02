@@ -12,6 +12,7 @@ private func setIfChanged<T: Equatable>(_ target: inout T, _ value: T) {
 }
 
 final class ChromeState: ObservableObject {
+    @Published var selectedTab: MainTab = .connect
     @Published var connected = false
     @Published var paused = false
     @Published var mode = "auto"
@@ -145,6 +146,38 @@ final class SecurityState: ObservableObject {
     @Published var audit: [AuditItem] = []
 }
 
+// MARK: - Unsaved Draft Store (Preserves Form Text Across Tab Switches Without Re-Render Storms)
+
+final class TabDraftStore {
+    var connectExpandedStep: Int = 1
+    var connectUserSelectedStep = false
+    var connectProvider = "ngrok"
+    var connectDomain = ""
+    var connectToken = ""
+    var connectSyncedDomainOnce = false
+
+    var bridgeCollabExpanded = false
+    var bridgeNotifyEnabled = false
+    var bridgeNotifyGmail = ""
+    var bridgeNotifyPass = ""
+    var bridgeNotifyRecipient = ""
+    var bridgeNotifySmtpHost = ""
+    var bridgeNotifySmtpPort = "465"
+    var bridgeShowNotifyAdvanced = false
+    var bridgeSyncedNotifyOnce = false
+
+    var companionAddProviderExpanded = false
+    var companionNewProvKind = "openai"
+    var companionNewProvName = ""
+    var companionNewProvUrl = ""
+    var companionNewProvKey = ""
+    var companionNewProvModels = ""
+    var companionSearchQuery = ""
+
+    var securityNewRoot = ""
+    var securityAuditQuery = ""
+}
+
 // MARK: - Store Coordinator
 
 final class MCPStore {
@@ -153,17 +186,20 @@ final class MCPStore {
     let collab = CollabState()
     let companion = CompanionState()
     let security = SecurityState()
+    let drafts = TabDraftStore()
 
     var onStatusChange: ((Bool, Bool) -> Void)?
     var onQueueUpdate: (([QueueTaskItem]) -> Void)?
     var onShowGuide: ((GuideHudConfig) -> Void)?
 
-    private let adminBase = "http://127.0.0.1:3848"
+    private var adminBase: String { "http://127.0.0.1:\(resolveLocalAdminPort())" }
     private let tokenLock = NSLock()
     private var cachedAdminToken = ""
     private var cachedTokenMtime: Date? = nil
 
     private var timer: Timer?
+    private var currentPollInterval: TimeInterval = 0
+    private(set) var isMainWindowVisible = false
     private var toastWork: DispatchWorkItem?
     private var activationRefreshWork: DispatchWorkItem?
     private var lastActivationRefreshAt: Date = .distantPast
@@ -215,17 +251,6 @@ final class MCPStore {
 
     // MARK: - Token & Path Helpers
 
-    private func resolveDataDir() -> String {
-        if let envDir = ProcessInfo.processInfo.environment["MAC_REMOTE_MCP_DATA_DIR"], !envDir.isEmpty {
-            return envDir
-        }
-        if let configured = Bundle.main.object(forInfoDictionaryKey: "MacRemoteMCPProjectRoot") as? String,
-           !configured.isEmpty {
-            return configured + "/data"
-        }
-        return NSHomeDirectory() + "/Documents/flow/mac-remote-mcp/data"
-    }
-
     private func invalidateTokenCache() {
         tokenLock.lock()
         cachedAdminToken = ""
@@ -234,7 +259,7 @@ final class MCPStore {
     }
 
     private func readAdminTokenCached() -> String {
-        let tokenPath = resolveDataDir() + "/admin.token"
+        let tokenPath = resolveLocalDataDir() + "/admin.token"
         tokenLock.lock()
         defer { tokenLock.unlock() }
         let attrs = try? FileManager.default.attributesOfItem(atPath: tokenPath)
@@ -275,26 +300,53 @@ final class MCPStore {
 
     // MARK: - Polling & Permissions
 
+    private var desiredPollInterval: TimeInterval {
+        if isMainWindowVisible || collab.queueTasks.contains(where: { $0.isActive }) {
+            return 3.0
+        }
+        return 20.0
+    }
+
+    func setMainWindowVisible(_ visible: Bool) {
+        let changed = isMainWindowVisible != visible
+        isMainWindowVisible = visible
+        reschedulePollingTimerIfNeeded()
+        if visible && changed && !isWindowInteracting {
+            refreshLocalPermissions()
+            refresh()
+        }
+    }
+
+    private func reschedulePollingTimerIfNeeded(force: Bool = false) {
+        let desired = desiredPollInterval
+        if !force && timer != nil && abs(currentPollInterval - desired) < 0.01 {
+            return
+        }
+        timer?.invalidate()
+        currentPollInterval = desired
+        let t = Timer(timeInterval: desired, repeats: true) { [weak self] _ in
+            guard let self, !self.isWindowInteracting else { return }
+            self.refreshLocalPermissions()
+            self.refresh()
+        }
+        t.tolerance = desired <= 4.0 ? 0.5 : 3.0
+        RunLoop.main.add(t, forMode: .default)
+        timer = t
+    }
+
     func startPolling() {
         refreshLocalPermissions()
         refresh()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             self?.checkForUpdates(silent: true)
         }
-        timer?.invalidate()
-        let t = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
-            guard let self, !self.isWindowInteracting else { return }
-            self.refreshLocalPermissions()
-            self.refresh()
-        }
-        t.tolerance = 0.5
-        RunLoop.main.add(t, forMode: .default)
-        timer = t
+        reschedulePollingTimerIfNeeded(force: true)
     }
 
     func stopPolling() {
         timer?.invalidate()
         timer = nil
+        currentPollInterval = 0
         activationRefreshWork?.cancel()
         activationRefreshWork = nil
     }
@@ -487,7 +539,10 @@ final class MCPStore {
         if let q = decoded.queue {
             let changed = collab.queueTasks != q
             setIfChanged(&collab.queueTasks, q)
-            if changed { onQueueUpdate?(q) }
+            if changed {
+                onQueueUpdate?(q)
+                reschedulePollingTimerIfNeeded()
+            }
         }
         if let d = decoded.driveBridge {
             setIfChanged(&collab.driveBridgeMode, d.mode)

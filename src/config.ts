@@ -299,21 +299,49 @@ export function appendAudit(entry: AuditEntry): void {
   fs.appendFileSync(getAuditPath(), line, { mode: 0o600 });
 }
 
+let auditCache: {
+  path: string;
+  mtimeMs: number;
+  size: number;
+  entries: AuditEntry[];
+} | null = null;
+
 export function readAudit(limit = 100): AuditEntry[] {
+  const clampedLimit = Math.max(1, Math.min(500, limit));
   const auditPath = getAuditPath();
   if (!fs.existsSync(auditPath)) {
+    auditCache = null;
     return [];
   }
-  const raw = fs.readFileSync(auditPath, "utf8");
-  const lines = raw.trim().split("\n").filter(Boolean);
-  const sliced = lines.slice(-Math.max(1, Math.min(500, limit)));
-  const entries: AuditEntry[] = [];
-  for (let i = sliced.length - 1; i >= 0; i--) {
-    try {
-      entries.push(JSON.parse(sliced[i]) as AuditEntry);
-    } catch {
-      // skip malformed line
+  try {
+    const stat = fs.statSync(auditPath);
+    if (
+      auditCache &&
+      auditCache.path === auditPath &&
+      auditCache.mtimeMs === stat.mtimeMs &&
+      auditCache.size === stat.size
+    ) {
+      return auditCache.entries.slice(0, clampedLimit);
     }
+    const raw = fs.readFileSync(auditPath, "utf8");
+    const lines = raw.trim().split("\n").filter(Boolean);
+    const sliced = lines.slice(-500);
+    const entries: AuditEntry[] = [];
+    for (let i = sliced.length - 1; i >= 0; i--) {
+      try {
+        entries.push(JSON.parse(sliced[i]) as AuditEntry);
+      } catch {
+        // skip malformed line
+      }
+    }
+    auditCache = {
+      path: auditPath,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      entries,
+    };
+    return entries.slice(0, clampedLimit);
+  } catch {
+    return [];
   }
-  return entries;
 }

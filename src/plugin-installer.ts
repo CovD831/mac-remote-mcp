@@ -110,8 +110,30 @@ function buildExpectedPluginFiles(): Array<{ relPath: string; content: string }>
   ];
 }
 
+const PLUGIN_STATUS_CACHE_TTL_MS = 5_000;
+let pluginStatusCache: {
+  key: string;
+  cachedAt: number;
+  value: CompanionPluginStatus;
+} | null = null;
+
+export function invalidateCompanionPluginStatusCache(): void {
+  pluginStatusCache = null;
+}
+
 export function getCompanionPluginStatus(): CompanionPluginStatus {
   const pluginsDir = getAntigravityPluginsDir();
+  const dataDir = getDataDir();
+  const cacheKey = `${pluginsDir}::${dataDir}`;
+  if (
+    process.env.NODE_ENV !== "test" &&
+    pluginStatusCache &&
+    pluginStatusCache.key === cacheKey &&
+    Date.now() - pluginStatusCache.cachedAt < PLUGIN_STATUS_CACHE_TTL_MS
+  ) {
+    return { ...pluginStatusCache.value };
+  }
+
   const installDir = getCompanionPluginInstallDir(pluginsDir);
   const entryPath = getCompanionEntryPath();
   const entryExists = fs.existsSync(entryPath);
@@ -150,7 +172,7 @@ export function getCompanionPluginStatus(): CompanionPluginStatus {
     }
   }
 
-  return {
+  const status: CompanionPluginStatus = {
     pluginName: COMPANION_PLUGIN_NAME,
     pluginsDir,
     installDir,
@@ -161,9 +183,18 @@ export function getCompanionPluginStatus(): CompanionPluginStatus {
     nodePath,
     ...(sourceError ? { lastError: sourceError } : {}),
   };
+  if (process.env.NODE_ENV !== "test") {
+    pluginStatusCache = {
+      key: cacheKey,
+      cachedAt: Date.now(),
+      value: status,
+    };
+  }
+  return { ...status };
 }
 
 export function installCompanionPlugin(): { ok: boolean; error?: string; plugin: CompanionPluginStatus } {
+  invalidateCompanionPluginStatusCache();
   const pluginsDir = getAntigravityPluginsDir();
   const installDir = getCompanionPluginInstallDir(pluginsDir);
   if (!isPathInside(installDir, pluginsDir) || path.basename(installDir) !== COMPANION_PLUGIN_NAME) {
@@ -182,9 +213,11 @@ export function installCompanionPlugin(): { ok: boolean; error?: string; plugin:
       fs.mkdirSync(path.dirname(destPath), { recursive: true });
       atomicWriteFileSync(destPath, file.content, 0o644);
     }
+    invalidateCompanionPluginStatusCache();
     const status = getCompanionPluginStatus();
     return { ok: true, plugin: status };
   } catch (err) {
+    invalidateCompanionPluginStatusCache();
     const status = getCompanionPluginStatus();
     const message = err instanceof Error ? err.message : String(err);
     return {
@@ -196,6 +229,7 @@ export function installCompanionPlugin(): { ok: boolean; error?: string; plugin:
 }
 
 export function uninstallCompanionPlugin(): { ok: boolean; error?: string; plugin: CompanionPluginStatus } {
+  invalidateCompanionPluginStatusCache();
   const pluginsDir = getAntigravityPluginsDir();
   const installDir = getCompanionPluginInstallDir(pluginsDir);
   if (!isPathInside(installDir, pluginsDir) || path.basename(installDir) !== COMPANION_PLUGIN_NAME) {
@@ -210,8 +244,10 @@ export function uninstallCompanionPlugin(): { ok: boolean; error?: string; plugi
     if (fs.existsSync(installDir)) {
       fs.rmSync(installDir, { recursive: true, force: true });
     }
+    invalidateCompanionPluginStatusCache();
     return { ok: true, plugin: getCompanionPluginStatus() };
   } catch (err) {
+    invalidateCompanionPluginStatusCache();
     const status = getCompanionPluginStatus();
     const message = err instanceof Error ? err.message : String(err);
     return {
