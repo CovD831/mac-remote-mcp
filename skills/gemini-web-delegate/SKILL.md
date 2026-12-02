@@ -24,10 +24,13 @@ Always prefer the bundled script over hand-crafting `curl` JSON so quotes and Ch
 # 1. Check service & list recent tasks
 bash scripts/delegate.sh status
 
-# 2. Submit a new delegated task (reads prompt from --prompt or stdin)
+# 2. Submit a new delegated task (supports --wait for synchronous return, --session for dedicated Web Task routing)
 bash scripts/delegate.sh submit \
   --title "调研 2026 主流方案对比" \
   --project "$(basename "$PWD")" \
+  --session "${ANTIGRAVITY_CONVERSATION_ID:-$(basename "$PWD")}" \
+  --wait \
+  --timeout 180 \
   --prompt "请联网对比 A/B/C 三种方案的优缺点，输出结构化 Markdown 报告，不要修改本地源码。"
 
 # 3. Check a specific task's live progress & sub-tasks

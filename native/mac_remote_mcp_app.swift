@@ -137,11 +137,29 @@ struct QueueTaskItem: Codable, Identifiable {
     var isActive: Bool { status == "pending" || status == "running" }
 }
 
+struct GuideHudConfig {
+    var title: String
+    var steps: [String]
+    var copyLabel: String? = nil
+    var copyValue: String? = nil
+}
+
 struct QueueNotifyInfo: Codable {
     var enabled: Bool
     var gmailUser: String
     var hasAppPassword: Bool
+    var senderEmail: String?
+    var recipientEmail: String?
+    var detectedRecipientEmail: String?
+    var effectiveRecipientEmail: String?
+    var smtpHost: String?
+    var smtpPort: Int?
+    var inferredHost: String?
+    var inferredProvider: String?
     var subjectTag: String
+    var lastTestStatus: String?
+    var lastTestAt: String?
+    var lastTestMessage: String?
 }
 
 struct DriveBridgeInfo: Codable {
@@ -155,6 +173,161 @@ struct DriveBridgeInfo: Codable {
     var lastError: String?
 }
 
+struct SessionDispatcherItem: Codable, Identifiable {
+    var agSessionId: String
+    var label: String
+    var routeKey: String
+    var generation: Int
+    var status: String
+    var dispatchCount: Int
+    var estimatedTurns: Int
+    var timeoutCount: Int
+    var avgLatencyMs: Int
+    var health: String
+    var healthReason: String
+    var subjectTag: String
+    var id: String { "\(agSessionId)-\(routeKey)" }
+}
+
+struct DispatchOverviewInfo: Codable {
+    var dispatchMode: String
+    var experimentalRiskAccepted: Bool
+    var sessions: [SessionDispatcherItem]
+    var warningCount: Int
+    var rotateCount: Int
+    var defaultWakeupPrompt: String?
+}
+
+struct CompanionExtensionItem: Codable, Identifiable {
+    var id: String
+    var name: String
+    var summary: String
+    var category: String
+    var phase: String
+    var enabled: Bool
+}
+
+struct InjectorStatusInfo: Codable {
+    var connected: Bool
+    var port: Int?
+    var targetTitle: String
+    var injectedCount: Int
+    var lastSyncAt: String
+    var lastError: String
+}
+
+struct ExternalProviderItem: Codable, Identifiable {
+    var id: String
+    var name: String
+    var kind: String
+    var baseUrl: String
+    var hasApiKey: Bool
+    var enabled: Bool
+    var models: [String]
+    var lastSyncAt: String
+    var lastError: String
+}
+
+struct ExternalModelRefItem: Codable, Equatable {
+    var providerId: String
+    var modelId: String
+}
+
+struct ExternalRoutingItem: Codable {
+    var mode: String
+    var singleModel: ExternalModelRefItem
+    var plannerModel: ExternalModelRefItem
+    var executorModel: ExternalModelRefItem
+}
+
+struct AvailableExternalModelItem: Codable, Identifiable {
+    var providerId: String
+    var providerName: String
+    var kind: String
+    var modelId: String
+    var displayLabel: String
+    var id: String { "\(providerId)::\(modelId)" }
+}
+
+struct MagpieAutoStatusInfo: Codable {
+    var detected: Bool
+    var addr: String
+    var modelCount: Int
+    var lastSyncAt: String
+    var lastError: String
+}
+
+struct ExternalModelsStateInfo: Codable {
+    var magpieAuto: MagpieAutoStatusInfo?
+    var providers: [ExternalProviderItem]
+    var routing: ExternalRoutingItem
+    var availableModels: [AvailableExternalModelItem]
+}
+
+struct TelemetryWindow5h: Codable {
+    var turns: Int
+    var toolCalls: Int
+    var estimatedTokens: Int
+    var estimatedCostUsd: Double
+}
+
+struct TelemetryWindowWeekly: Codable {
+    var turns: Int
+    var toolCalls: Int
+    var estimatedTokens: Int
+    var estimatedCostUsd: Double
+    var compactions: Int
+}
+
+struct TelemetryHeatmapDayItem: Codable, Identifiable {
+    var date: String
+    var turns: Int
+    var tokens: Int
+    var level: Int
+    var id: String { date }
+}
+
+struct TelemetryAnomalyItem: Codable, Identifiable {
+    var id: String
+    var kind: String
+    var conversationId: String
+    var title: String
+    var detail: String
+    var timestamp: String
+}
+
+struct AntigravityTelemetryInfo: Codable {
+    var available: Bool
+    var dataDir: String
+    var scannedSessions: Int
+    var window5h: TelemetryWindow5h
+    var windowWeekly: TelemetryWindowWeekly
+    var heatmap12Weeks: [TelemetryHeatmapDayItem]
+    var anomalies: [TelemetryAnomalyItem]
+    var updatedAt: String
+}
+
+struct TelemetryOverviewResponse: Codable {
+    var ok: Bool
+    var telemetry: AntigravityTelemetryInfo
+}
+
+struct TranscriptSearchHitItem: Codable, Identifiable {
+    var conversationId: String
+    var title: String
+    var stepIndex: Int
+    var role: String
+    var snippet: String
+    var updatedAt: String
+    var id: String { "\(conversationId)-\(stepIndex)" }
+}
+
+struct TranscriptSearchResponse: Codable {
+    var ok: Bool
+    var query: String
+    var hits: [TranscriptSearchHitItem]
+}
+
 struct AdminStateResponse: Codable {
     var policy: PolicyState
     var oauth: OAuthStats
@@ -165,6 +338,10 @@ struct AdminStateResponse: Codable {
     var projects: [WorkspaceItem]?
     var queue: [QueueTaskItem]?
     var driveBridge: DriveBridgeInfo?
+    var dispatch: DispatchOverviewInfo?
+    var extensions: [CompanionExtensionItem]?
+    var injector: InjectorStatusInfo?
+    var externalModels: ExternalModelsStateInfo?
     var queueNotify: QueueNotifyInfo?
     var usage: UsageSummary?
     var audit: [AuditItem]?
@@ -185,16 +362,19 @@ enum DS {
     static let rOuter: CGFloat = 24
     static let rCard: CGFloat = 18
     static let rInner: CGFloat = 12
+
+    // Refined Apple-style restrained emerald green (not harsh, not cheap)
+    static let accentGreen = Color(red: 0.19, green: 0.72, blue: 0.44)
 }
 
 struct PureFrostedBackdrop: NSViewRepresentable {
-    var material: NSVisualEffectView.Material = .hudWindow
+    var material: NSVisualEffectView.Material = .underWindowBackground
     func makeNSView(context: Context) -> NSVisualEffectView {
         let v = NSVisualEffectView()
         v.material = material
         v.blendingMode = .behindWindow
         v.state = .active
-        v.isEmphasized = true
+        v.isEmphasized = false
         return v
     }
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
@@ -203,7 +383,7 @@ struct PureFrostedBackdrop: NSViewRepresentable {
     }
 }
 
-/// True Refractive Liquid Glass Surface (macOS 26 GlassEffectContainer + specular edge highlight).
+/// Crisp, Clearly Legible Floating HUD Surface (high-contrast frosted backdrop so floating HUDs never disappear over busy windows).
 struct LiquidGlassSurface: View {
     var cornerRadius: CGFloat = DS.rOuter
     var interactive: Bool = false
@@ -213,79 +393,61 @@ struct LiquidGlassSurface: View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let rim = LinearGradient(
             colors: scheme == .dark
-                ? [Color.white.opacity(0.42), Color.white.opacity(0.08), Color.white.opacity(0.22)]
-                : [Color.white.opacity(0.95), Color.black.opacity(0.09), Color.black.opacity(0.14)],
+                ? [Color.white.opacity(0.45), Color.white.opacity(0.14), Color.white.opacity(0.28)]
+                : [Color.white.opacity(0.98), Color.black.opacity(0.10), Color.black.opacity(0.14)],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
 
-        Group {
-            if #available(macOS 26.0, *) {
-                GlassEffectContainer {
-                    if interactive {
-                        Color.clear.glassEffect(.regular.interactive(), in: .rect(cornerRadius: cornerRadius))
-                    } else {
-                        Color.clear.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
-                    }
-                }
-            } else {
-                PureFrostedBackdrop(material: .popover).clipShape(shape)
-            }
+        ZStack {
+            PureFrostedBackdrop(material: .popover).clipShape(shape)
+            shape.fill(Color(nsColor: .windowBackgroundColor).opacity(scheme == .dark ? 0.72 : 0.80))
         }
-        .overlay(shape.strokeBorder(rim, lineWidth: 0.9))
+        .overlay(shape.strokeBorder(rim, lineWidth: 0.95))
     }
 }
 
-/// Translucent resting card (sits cleanly on the Frosted Window Canvas without double-glass muddiness).
+/// Ultra-lightweight 120Hz Optical Glass Card (zero per-card hover state thrashing, pure GPU static bevels).
 struct FrostedCard<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     var cornerRadius: CGFloat = DS.rCard
     var padding: CGFloat = DS.xl
     var liquid: Bool = false
     var selected: Bool = false
-    @State private var hovered = false
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let rim = LinearGradient(
+        let outerRim = LinearGradient(
             colors: scheme == .dark
-                ? [Color.white.opacity(0.24), Color.white.opacity(0.06)]
-                : [Color.white.opacity(0.92), Color.black.opacity(0.12)],
-            startPoint: .top,
-            endPoint: .bottom
+                ? [Color.white.opacity(0.42), Color.white.opacity(0.10), Color.white.opacity(0.26)]
+                : [Color.white.opacity(0.98), Color.white.opacity(0.50), Color.black.opacity(0.08)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
         )
 
         content()
             .padding(padding)
-            .background {
-                if liquid {
-                    LiquidGlassSurface(cornerRadius: cornerRadius)
-                } else {
-                    shape.fill(
-                        scheme == .dark
-                            ? Color.white.opacity(selected ? 0.14 : (hovered ? 0.09 : 0.06))
-                            : Color.white.opacity(selected ? 0.92 : (hovered ? 0.80 : 0.68))
+            .background(
+                shape.fill(
+                    LinearGradient(
+                        colors: scheme == .dark
+                            ? [Color.white.opacity(selected ? 0.16 : 0.095), Color.white.opacity(selected ? 0.08 : 0.045)]
+                            : [Color.white.opacity(selected ? 0.90 : 0.78), Color.white.opacity(selected ? 0.74 : 0.62)],
+                        startPoint: .top,
+                        endPoint: .bottom
                     )
-                }
-            }
+                )
+            )
             .overlay(
                 shape.strokeBorder(
                     selected
-                        ? AnyShapeStyle(Color.primary.opacity(0.68))
-                        : AnyShapeStyle(liquid ? Color.clear : Color.clear),
-                    lineWidth: selected ? 1.4 : 0
+                        ? AnyShapeStyle(Color.primary.opacity(scheme == .dark ? 0.72 : 0.45))
+                        : AnyShapeStyle(outerRim),
+                    lineWidth: selected ? 1.25 : 0.9
                 )
             )
-            .overlay(
-                shape.strokeBorder(
-                    (!liquid && !selected) ? rim : LinearGradient(colors: [.clear], startPoint: .top, endPoint: .bottom),
-                    lineWidth: 0.75
-                )
-            )
-            .animation(.easeOut(duration: 0.16), value: hovered)
-            .animation(.easeOut(duration: 0.18), value: selected)
-            .onHover { hovered = $0 }
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0.18 : 0.055), radius: 6, x: 0, y: 2.5)
     }
 }
 
@@ -319,70 +481,276 @@ struct RecessedField: View {
     }
 }
 
-/// Liquid Glass Segmented Capsule with smooth matchedGeometryEffect slide.
+/// True Apple Liquid Glass Segmented Control: continuous pixel-by-pixel cursor tracking, liquid lens stretch while moving, elastic settle.
 struct LiquidSegmentBar<Option: Hashable & Identifiable>: View {
     @Environment(\.colorScheme) private var scheme
     let options: [Option]
     @Binding var selection: Option
     let label: (Option) -> String
-    @Namespace private var ns
+    @State private var isPressing = false
+    @State private var dragThumbX: CGFloat? = nil
+
+    private var selectedIndex: Int {
+        options.firstIndex(of: selection) ?? 0
+    }
 
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options) { opt in
-                let active = opt == selection
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                        selection = opt
+        GeometryReader { geo in
+            let count = max(1, options.count)
+            let pad: CGFloat = 3
+            let innerW = max(1, geo.size.width - pad * 2)
+            let segW = innerW / CGFloat(count)
+            let slotX = pad + CGFloat(selectedIndex) * segW
+            let activeX = dragThumbX ?? slotX
+            let thumbW = isPressing ? segW * 1.06 : segW
+            let clampedX = min(geo.size.width - pad - thumbW, max(pad, activeX - (thumbW - segW) / 2))
+
+            ZStack(alignment: .leading) {
+                // Liquid glass lens thumb: flows continuously under cursor with subtle stretch & luminous rim
+                Capsule(style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: scheme == .dark
+                                ? [Color.white.opacity(isPressing ? 0.34 : 0.25), Color.white.opacity(isPressing ? 0.20 : 0.14)]
+                                : [Color.white.opacity(isPressing ? 1.0 : 0.98), Color.white.opacity(isPressing ? 0.88 : 0.84)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(scheme == .dark ? 0.65 : 1.0), Color.white.opacity(scheme == .dark ? 0.18 : 0.45)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.9
+                            )
+                    )
+                    .shadow(color: Color.black.opacity(scheme == .dark ? 0.28 : 0.11), radius: isPressing ? 7 : 4, y: isPressing ? 2.5 : 1.5)
+                    .frame(width: thumbW, height: max(1, geo.size.height - pad * 2))
+                    .offset(x: clampedX)
+                    .animation(
+                        dragThumbX != nil
+                            ? .interactiveSpring(response: 0.14, dampingFraction: 0.86)
+                            : .spring(response: 0.34, dampingFraction: 0.78),
+                        value: clampedX
+                    )
+                    .animation(.spring(response: 0.22, dampingFraction: 0.78), value: isPressing)
+
+                HStack(spacing: 0) {
+                    ForEach(options) { opt in
+                        let active = opt == selection
+                        Text(label(opt))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(active ? Color.primary : Color.secondary)
+                            .animation(.easeOut(duration: 0.18), value: active)
+                            .frame(width: segW, height: geo.size.height)
+                            .contentShape(Rectangle())
                     }
-                } label: {
-                    Text(label(opt))
-                        .font(.system(size: 12.5, weight: active ? .semibold : .regular))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(active ? Color.primary : Color.secondary)
-                        .padding(.horizontal, DS.md)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity)
-                        .background {
-                            if active {
-                                Capsule(style: .continuous)
-                                    .fill(scheme == .dark ? Color.white.opacity(0.22) : Color.white.opacity(0.94))
-                                    .overlay(
-                                        Capsule(style: .continuous)
-                                            .strokeBorder(Color.white.opacity(scheme == .dark ? 0.30 : 0.95), lineWidth: 0.7)
-                                    )
-                                    .shadow(color: Color.black.opacity(scheme == .dark ? 0.22 : 0.08), radius: 3, y: 1)
-                                    .matchedGeometryEffect(id: "segActivePill", in: ns)
-                            }
-                        }
-                        .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, pad)
             }
+            .contentShape(Capsule(style: .continuous))
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if !isPressing { isPressing = true }
+                        let rawCenter = value.location.x - segW / 2
+                        let minX = pad
+                        let maxX = geo.size.width - pad - segW
+                        // Elastic rubber-band resistance at both ends
+                        let x: CGFloat
+                        if rawCenter < minX {
+                            x = minX - (minX - rawCenter) * 0.18
+                        } else if rawCenter > maxX {
+                            x = maxX + (rawCenter - maxX) * 0.18
+                        } else {
+                            x = rawCenter
+                        }
+                        dragThumbX = x
+                        let relX = max(0, min(innerW - 0.1, value.location.x - pad))
+                        let idx = min(count - 1, max(0, Int(relX / segW)))
+                        let target = options[idx]
+                        if selection != target {
+                            selection = target
+                        }
+                    }
+                    .onEnded { _ in
+                        isPressing = false
+                        dragThumbX = nil
+                    }
+            )
         }
-        .padding(3)
-        .background {
-            if #available(macOS 26.0, *) {
-                Color.clear.glassEffect(.regular, in: .capsule)
-            } else {
-                Capsule(style: .continuous).fill(.ultraThinMaterial)
-            }
-        }
+        .frame(height: 32)
+        .background(
+            Capsule(style: .continuous)
+                .fill(scheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.055))
+        )
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(Color.white.opacity(scheme == .dark ? 0.22 : 0.72), lineWidth: 0.75)
+                .strokeBorder(Color.white.opacity(scheme == .dark ? 0.22 : 0.78), lineWidth: 0.75)
         )
     }
 }
 
-/// Flagship Pill Button: Primary = Monochrome High-Contrast; Secondary = Interactive Liquid Glass.
+/// Full-bleed tactile Apple-style header press style: 100% of the card header surface is clickable edge-to-edge.
+struct AppleTactileRowButtonStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var scheme
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                configuration.isPressed
+                    ? (scheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.04))
+                    : Color.clear
+            )
+            .contentShape(Rectangle())
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+    }
+}
+
+/// Enables native macOS elastic overscroll + silky 120Hz physical inertia for discrete mouse wheels (active tab only).
+struct SmoothScrollEnabler: NSViewRepresentable {
+    var isActive: Bool = true
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        context.coordinator.isActive = isActive
+        let v = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            context.coordinator.attach(from: v)
+        }
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.isActive = isActive
+        if context.coordinator.scrollView == nil {
+            DispatchQueue.main.async {
+                context.coordinator.attach(from: nsView)
+            }
+        }
+    }
+
+    final class Coordinator {
+        var isActive: Bool = true
+        weak var scrollView: NSScrollView?
+        private var eventMonitor: Any?
+        private var animTimer: Timer?
+        private var targetY: CGFloat = 0
+        private var currentY: CGFloat = 0
+        private var animating = false
+
+        func attach(from view: NSView) {
+            var cur: NSView? = view.superview
+            while let c = cur {
+                if let sv = c as? NSScrollView {
+                    self.scrollView = sv
+                    sv.verticalScrollElasticity = .allowed
+                    sv.horizontalScrollElasticity = .none
+                    sv.scrollerStyle = .overlay
+                    sv.usesPredominantAxisScrolling = true
+                    installWheelMonitor()
+                    return
+                }
+                cur = c.superview
+            }
+        }
+
+        private func installWheelMonitor() {
+            guard eventMonitor == nil else { return }
+            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self, self.isActive, let sv = self.scrollView,
+                      let win = sv.window, event.window === win,
+                      !event.hasPreciseScrollingDeltas else {
+                    return event
+                }
+                // Check cursor is inside our scrollView bounds
+                let loc = sv.convert(event.locationInWindow, from: nil)
+                guard sv.bounds.contains(loc) else { return event }
+
+                let clip = sv.contentView
+                let docHeight = sv.documentView?.bounds.height ?? 0
+                let maxY = max(0, docHeight - clip.bounds.height)
+                if !self.animating {
+                    self.currentY = clip.bounds.origin.y
+                    self.targetY = self.currentY
+                }
+                // Crisp, light mouse-wheel impulse with gentle acceleration on fast flicks
+                let baseStep: CGFloat = 42.0
+                let boost: CGFloat = abs(self.targetY - self.currentY) > 140 ? 1.35 : 1.0
+                let delta = -event.scrollingDeltaY * baseStep * boost
+                self.targetY = min(maxY, max(0, self.targetY + delta))
+                self.startInertiaLoop()
+                return nil
+            }
+        }
+
+        private func startInertiaLoop() {
+            if animating { return }
+            animating = true
+            animTimer?.invalidate()
+            animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+                guard let self, let sv = self.scrollView else {
+                    self?.stopInertiaLoop()
+                    return
+                }
+                let diff = self.targetY - self.currentY
+                if abs(diff) < 0.4 {
+                    self.currentY = self.targetY
+                    sv.contentView.scroll(to: NSPoint(x: 0, y: self.currentY))
+                    sv.reflectScrolledClipView(sv.contentView)
+                    self.stopInertiaLoop()
+                    return
+                }
+                // Snappy start with smooth physical deceleration tail
+                self.currentY += diff * 0.22
+                sv.contentView.scroll(to: NSPoint(x: 0, y: self.currentY))
+                sv.reflectScrolledClipView(sv.contentView)
+            }
+            if let t = animTimer {
+                RunLoop.main.add(t, forMode: .common)
+            }
+        }
+
+        private func stopInertiaLoop() {
+            animating = false
+            animTimer?.invalidate()
+            animTimer = nil
+        }
+
+        deinit {
+            stopInertiaLoop()
+            if let m = eventMonitor {
+                NSEvent.removeMonitor(m)
+            }
+        }
+    }
+}
+
+/// Flagship Pill Button: 120 FPS Optical Glass Pill (pure GPU gradients + specular bevel, zero per-button Metal backdrop lag, identical focused/unfocused).
 struct AppleGlassButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var scheme
     var primary: Bool = false
     var compact: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
+        let rim = LinearGradient(
+            colors: primary
+                ? (scheme == .dark
+                    ? [Color.white.opacity(0.90), Color.white.opacity(0.32)]
+                    : [Color.white.opacity(0.38), Color.black.opacity(0.20)])
+                : (scheme == .dark
+                    ? [Color.white.opacity(0.55), Color.white.opacity(0.14), Color.white.opacity(0.30)]
+                    : [Color.white.opacity(0.98), Color.white.opacity(0.45), Color.black.opacity(0.10)]),
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        let pressed = configuration.isPressed
         configuration.label
             .font(.system(size: compact ? 12 : 13, weight: primary ? .semibold : .medium))
             .foregroundStyle(primary ? (scheme == .dark ? Color.black : Color.white) : Color.primary)
@@ -391,25 +759,36 @@ struct AppleGlassButtonStyle: ButtonStyle {
             .background {
                 if primary {
                     Capsule(style: .continuous)
-                        .fill(scheme == .dark ? Color.white.opacity(0.94) : Color(white: 0.11))
+                        .fill(
+                            LinearGradient(
+                                colors: scheme == .dark
+                                    ? [Color.white.opacity(0.96), Color.white.opacity(0.84)]
+                                    : [Color(white: 0.18), Color(white: 0.09)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
                 } else {
-                    if #available(macOS 26.0, *) {
-                        Color.clear.glassEffect(.regular.interactive(), in: .capsule)
-                    } else {
-                        Capsule(style: .continuous).fill(.thinMaterial)
-                    }
+                    Capsule(style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: scheme == .dark
+                                    ? [Color.white.opacity(pressed ? 0.18 : 0.13), Color.white.opacity(pressed ? 0.09 : 0.05)]
+                                    : [Color.white.opacity(pressed ? 0.94 : 0.88), Color.white.opacity(pressed ? 0.72 : 0.62)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
                 }
             }
             .overlay(
                 Capsule(style: .continuous)
-                    .strokeBorder(
-                        primary ? Color.clear : (scheme == .dark ? Color.white.opacity(0.22) : Color.black.opacity(0.14)),
-                        lineWidth: 0.75
-                    )
+                    .strokeBorder(rim, lineWidth: 0.9)
             )
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0.22 : 0.09), radius: pressed ? 2 : 6, x: 0, y: pressed ? 1 : 2.5)
             .contentShape(Capsule(style: .continuous))
-            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
-            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+            .scaleEffect(pressed ? 0.965 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: pressed)
     }
 }
 
@@ -605,7 +984,16 @@ final class MCPStore: ObservableObject {
     @Published var queueNotifyEnabled: Bool = false
     @Published var queueNotifyGmail: String = ""
     @Published var queueNotifyHasPass: Bool = false
+    @Published var queueNotifyRecipient: String = ""
+    @Published var queueNotifyDetectedRecipient: String = ""
+    @Published var queueNotifyEffectiveRecipient: String = ""
+    @Published var queueNotifySmtpHost: String = ""
+    @Published var queueNotifySmtpPort: Int = 465
+    @Published var queueNotifyInferredProvider: String = ""
     @Published var queueNotifyTag: String = "[MCP-QUEUE]"
+    @Published var queueNotifyLastTestStatus: String = ""
+    @Published var queueNotifyLastTestAt: String = ""
+    @Published var queueNotifyLastTestMessage: String = ""
     @Published var testingNotify: Bool = false
     @Published var driveBridgeMode: String = "tunnel"
     @Published var driveBridgeRoot: String = ""
@@ -615,6 +1003,20 @@ final class MCPStore: ObservableObject {
     @Published var driveBridgeDetectedRoots: [String] = []
     @Published var driveBridgeLastError: String = ""
     @Published var savingDriveBridge: Bool = false
+    @Published var dispatchMode: String = "safe_semi_auto"
+    @Published var experimentalRiskAccepted: Bool = false
+    @Published var dispatchSessions: [SessionDispatcherItem] = []
+    @Published var dispatchWarningCount: Int = 0
+    @Published var dispatchRotateCount: Int = 0
+    @Published var companionExtensions: [CompanionExtensionItem] = []
+    @Published var injectorStatus: InjectorStatusInfo? = nil
+    @Published var launchingInjector: Bool = false
+    @Published var externalModelsState: ExternalModelsStateInfo? = nil
+    @Published var savingExternalProvider: Bool = false
+    @Published var agTelemetry: AntigravityTelemetryInfo? = nil
+    @Published var transcriptHits: [TranscriptSearchHitItem] = []
+    @Published var searchingTranscripts: Bool = false
+    @Published var lastTelemetryFetchAt: Date = .distantPast
     @Published var antigravitySkillInstalled: Bool = false
     @Published var installingSkill: Bool = false
     @Published var scannedTabs: [ScannedBrowserTab] = []
@@ -623,6 +1025,7 @@ final class MCPStore: ObservableObject {
     @Published var audit: [AuditItem] = []
 
     var onQueueUpdate: (([QueueTaskItem]) -> Void)?
+    var onShowGuide: ((GuideHudConfig) -> Void)?
 
     @Published var busyTunnel = false
     @Published var testingTunnel = false
@@ -674,15 +1077,24 @@ final class MCPStore: ObservableObject {
     private var backendAccessibility = false
     private var backendScreenRecording = false
     private var checkingPerms = false
+    private var lastPermCheckAt: Date = .distantPast
+    private var lastStateData: Data? = nil
 
-    /// Spawns a fresh 10ms child instance of our own signed executable (`--check-perms`)
-    /// so macOS TCC queries TCC.db freshly — bypassing macOS's per-process cache for Screen Recording!
-    func refreshLocalPermissions() {
+    /// Spawns a fresh child instance (`--check-perms`) only when permissions are not yet granted or every 15s,
+    /// avoiding 1.5s subprocess storms that choke UI responsiveness.
+    func refreshLocalPermissions(force: Bool = false) {
+        let now = Date()
+        if !force && accessibilityGranted && screenRecordingGranted && now.timeIntervalSince(lastPermCheckAt) < 15.0 {
+            return
+        }
+        lastPermCheckAt = now
         let inProcAcc = AXIsProcessTrusted()
         let inProcScr = detectScreenRecordingLive()
         DispatchQueue.main.async {
-            self.accessibilityGranted = inProcAcc || self.backendAccessibility
-            self.screenRecordingGranted = inProcScr || self.backendScreenRecording
+            let nextAcc = inProcAcc || self.backendAccessibility
+            let nextScr = inProcScr || self.backendScreenRecording
+            if self.accessibilityGranted != nextAcc { self.accessibilityGranted = nextAcc }
+            if self.screenRecordingGranted != nextScr { self.screenRecordingGranted = nextScr }
         }
 
         guard !checkingPerms, let exePath = Bundle.main.executablePath else { return }
@@ -709,8 +1121,10 @@ final class MCPStore: ObservableObject {
             }
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.accessibilityGranted = freshAcc || self.backendAccessibility
-                self.screenRecordingGranted = freshScr || self.backendScreenRecording
+                let nextAcc = freshAcc || self.backendAccessibility
+                let nextScr = freshScr || self.backendScreenRecording
+                if self.accessibilityGranted != nextAcc { self.accessibilityGranted = nextAcc }
+                if self.screenRecordingGranted != nextScr { self.screenRecordingGranted = nextScr }
             }
         }
     }
@@ -734,7 +1148,7 @@ final class MCPStore: ObservableObject {
             self?.checkForUpdates(silent: true)
         }
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.refreshLocalPermissions()
             self?.refresh()
         }
@@ -757,17 +1171,25 @@ final class MCPStore: ObservableObject {
         }
     }
 
-    func refresh() {
+    func refresh(force: Bool = false) {
         guard let url = URL(string: "\(adminBase)/api/state") else { return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 2.0
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             guard let self, let data,
-                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let decoded = try? JSONDecoder().decode(AdminStateResponse.self, from: data) else {
-                DispatchQueue.main.async { self?.connected = false }
+                  let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                DispatchQueue.main.async {
+                    if self?.connected != false { self?.connected = false }
+                }
                 return
             }
+            if !force && self.lastStateData == data {
+                return
+            }
+            guard let decoded = try? JSONDecoder().decode(AdminStateResponse.self, from: data) else {
+                return
+            }
+            self.lastStateData = data
             DispatchQueue.main.async {
                 let prevPaused = self.paused
                 self.connected = true
@@ -836,11 +1258,39 @@ final class MCPStore: ObservableObject {
                     self.driveBridgeDetectedRoots = d.detectedRoots ?? []
                     self.driveBridgeLastError = d.lastError ?? ""
                 }
+                if let disp = decoded.dispatch {
+                    self.dispatchMode = disp.dispatchMode
+                    self.experimentalRiskAccepted = disp.experimentalRiskAccepted
+                    self.dispatchSessions = disp.sessions
+                    self.dispatchWarningCount = disp.warningCount
+                    self.dispatchRotateCount = disp.rotateCount
+                }
+                if let exts = decoded.extensions {
+                    self.companionExtensions = exts
+                }
+                if let inj = decoded.injector {
+                    self.injectorStatus = inj
+                }
+                if let extm = decoded.externalModels {
+                    self.externalModelsState = extm
+                }
+                if Date().timeIntervalSince(self.lastTelemetryFetchAt) >= 18.0 {
+                    self.refreshTelemetry()
+                }
                 if let n = decoded.queueNotify {
                     self.queueNotifyEnabled = n.enabled
-                    self.queueNotifyGmail = n.gmailUser
+                    self.queueNotifyGmail = n.senderEmail ?? n.gmailUser
                     self.queueNotifyHasPass = n.hasAppPassword
+                    self.queueNotifyRecipient = n.recipientEmail ?? ""
+                    self.queueNotifyDetectedRecipient = n.detectedRecipientEmail ?? ""
+                    self.queueNotifyEffectiveRecipient = n.effectiveRecipientEmail ?? ""
+                    self.queueNotifySmtpHost = n.smtpHost ?? ""
+                    self.queueNotifySmtpPort = n.smtpPort ?? 465
+                    self.queueNotifyInferredProvider = n.inferredProvider ?? ""
                     self.queueNotifyTag = n.subjectTag
+                    self.queueNotifyLastTestStatus = n.lastTestStatus ?? ""
+                    self.queueNotifyLastTestAt = n.lastTestAt ?? ""
+                    self.queueNotifyLastTestMessage = n.lastTestMessage ?? ""
                 }
                 self.usage = decoded.usage
                 self.audit = decoded.audit ?? []
@@ -875,15 +1325,31 @@ final class MCPStore: ObservableObject {
     }
 
     func setMode(_ newMode: String) {
+        let prev = mode
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+            mode = newMode
+        }
         postJSON("/api/policy", body: ["approvalMode": newMode]) { ok, _ in
-            if ok { self.showToast("已切换至 \(newMode.uppercased())") }
+            if ok {
+                self.showToast("已切换至 \(newMode.uppercased())")
+            } else {
+                self.mode = prev
+            }
         }
     }
 
     func togglePause() {
+        let prev = paused
         let next = !paused
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+            paused = next
+        }
         postJSON("/api/policy", body: ["paused": next]) { ok, _ in
-            if ok { self.showToast(next ? "已暂停远程操控" : "已恢复运行") }
+            if ok {
+                self.showToast(next ? "已暂停远程操控" : "已恢复运行")
+            } else {
+                self.paused = prev
+            }
         }
     }
 
@@ -1099,15 +1565,29 @@ final class MCPStore: ObservableObject {
         if let u = URL(string: raw) { NSWorkspace.shared.open(u) }
     }
 
-    func saveAndTestQueueNotify(gmailUser: String, appPassword: String, completion: ((Bool) -> Void)? = nil) {
-        let cleanedUser = gmailUser.trimmingCharacters(in: .whitespacesAndNewlines)
+    func saveAndTestQueueNotify(
+        senderEmail: String,
+        appPassword: String,
+        recipientEmail: String = "",
+        smtpHost: String = "",
+        smtpPort: Int = 465,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        let cleanedSender = senderEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedPass = appPassword.replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
+        let cleanedRecipient = recipientEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedHost = smtpHost.trimmingCharacters(in: .whitespacesAndNewlines)
         var body: [String: Any] = [
             "enabled": true,
-            "gmailUser": cleanedUser,
+            "senderEmail": cleanedSender,
+            "gmailUser": cleanedSender,
+            "recipientEmail": cleanedRecipient,
+            "smtpHost": cleanedHost,
+            "smtpPort": smtpPort,
             "subjectTag": "[MCP-QUEUE]"
         ]
         if !cleanedPass.isEmpty {
+            body["senderPassword"] = cleanedPass
             body["gmailAppPassword"] = cleanedPass
         }
         testingNotify = true
@@ -1115,10 +1595,27 @@ final class MCPStore: ObservableObject {
             self.testingNotify = false
             if ok {
                 self.queueNotifyEnabled = true
-                self.queueNotifyGmail = cleanedUser
+                self.queueNotifyGmail = cleanedSender
                 self.queueNotifyHasPass = true
-                self.showToast("已热加载保存，测试触发邮件已发送至 Gmail")
+                self.queueNotifyRecipient = cleanedRecipient
+                self.queueNotifySmtpHost = cleanedHost
+                self.queueNotifySmtpPort = smtpPort
+                if let qn = json["queueNotify"] as? [String: Any] {
+                    if let effRec = qn["effectiveRecipientEmail"] as? String {
+                        self.queueNotifyEffectiveRecipient = effRec
+                    }
+                    if let st = qn["lastTestStatus"] as? String { self.queueNotifyLastTestStatus = st }
+                    if let at = qn["lastTestAt"] as? String { self.queueNotifyLastTestAt = at }
+                    if let msg = qn["lastTestMessage"] as? String { self.queueNotifyLastTestMessage = msg }
+                }
+                let targetLabel = self.queueNotifyEffectiveRecipient.isEmpty ? "接收邮箱" : self.queueNotifyEffectiveRecipient
+                self.showToast("测试通过！唤醒邮件已发往 \(targetLabel)")
             } else {
+                if let qn = json["queueNotify"] as? [String: Any] {
+                    if let st = qn["lastTestStatus"] as? String { self.queueNotifyLastTestStatus = st }
+                    if let at = qn["lastTestAt"] as? String { self.queueNotifyLastTestAt = at }
+                    if let msg = qn["lastTestMessage"] as? String { self.queueNotifyLastTestMessage = msg }
+                }
                 let errMsg = (json["error"] as? String) ?? "保存或测试发送失败"
                 let saved = (json["saved"] as? Bool) ?? false
                 self.showToast(saved ? "配置已保存，但测试发送失败：\(errMsg)" : errMsg)
@@ -1136,6 +1633,202 @@ final class MCPStore: ObservableObject {
                 self.showToast((json["error"] as? String) ?? "更新失败")
             }
         }
+    }
+
+    func setDispatchMode(_ mode: String, riskAccepted: Bool = false) {
+        var body: [String: Any] = ["mode": mode]
+        if riskAccepted { body["riskAccepted"] = true }
+        postJSON("/api/dispatch/mode", body: body) { ok, json in
+            if ok {
+                self.dispatchMode = mode
+                if riskAccepted { self.experimentalRiskAccepted = true }
+                self.showToast(mode == "experimental_auto" ? "已切换为实验性全自动模式" : "已切换为安全半自动模式")
+            } else {
+                self.showToast((json["error"] as? String) ?? "切换调度模式失败")
+            }
+        }
+    }
+
+    func bindSessionAndOpen(agSessionId: String, label: String) {
+        postJSON("/api/dispatch/bind", body: ["agSessionId": agSessionId, "label": label]) { ok, json in
+            guard ok, let prompt = json["wakeupPrompt"] as? String else {
+                self.showToast((json["error"] as? String) ?? "创建会话路由失败")
+                return
+            }
+            let geminiUrl = (json["geminiUrl"] as? String) ?? "https://gemini.google.com/app"
+            let routeKey = ((json["record"] as? [String: Any])?["routeKey"] as? String) ?? agSessionId
+            self.copyRaw(prompt)
+            self.openURL(geminiUrl)
+            self.onShowGuide?(
+                GuideHudConfig(
+                    title: "激活专属调度 Task（\(routeKey)）",
+                    steps: [
+                        "在 Gemini 左侧新建一条空白 Task 对话",
+                        "直接按 ⌘V 粘贴已复制的初始化指令并发送，激活后本机自动放行待办"
+                    ],
+                    copyLabel: "重新复制初始化指令",
+                    copyValue: prompt
+                )
+            )
+            self.showToast("已复制「\(routeKey)」初始化口令并打开 Gemini")
+        }
+    }
+
+    func rotateSessionAndOpen(agSessionId: String) {
+        postJSON("/api/dispatch/rotate", body: ["agSessionId": agSessionId]) { ok, json in
+            guard ok, let prompt = json["wakeupPrompt"] as? String else {
+                self.showToast((json["error"] as? String) ?? "换代失败")
+                return
+            }
+            let geminiUrl = (json["geminiUrl"] as? String) ?? "https://gemini.google.com/app"
+            let routeKey = ((json["record"] as? [String: Any])?["routeKey"] as? String) ?? "新版"
+            let prevKey = (json["previousRouteKey"] as? String) ?? "旧版"
+            self.copyRaw(prompt)
+            self.openURL(geminiUrl)
+            self.onShowGuide?(
+                GuideHudConfig(
+                    title: "平滑换代：\(prevKey) → \(routeKey)",
+                    steps: [
+                        "在 Gemini 新建空白 Task，直接按 ⌘V 发送（已自动附带交接快照）",
+                        "激活后建议顺手在 Scheduled 页面暂停或删除旧 \(prevKey) 计划"
+                    ],
+                    copyLabel: "重新复制换代指令",
+                    copyValue: prompt
+                )
+            )
+            self.showToast("已生成 \(routeKey) 交接口令并打开 Gemini")
+        }
+    }
+
+    func toggleCompanionExtension(id: String, enabled: Bool) {
+        postJSON("/api/extensions/toggle", body: ["id": id, "enabled": enabled]) { ok, json in
+            if ok {
+                let connected = ((json["injector"] as? [String: Any])?["connected"] as? Bool) ?? false
+                self.showToast(
+                    enabled
+                        ? (connected ? "已热注入到 Antigravity" : "扩展已启用（开启热注入后实时生效）")
+                        : (connected ? "已从 Antigravity 实时卸载" : "扩展已停用")
+                )
+            } else {
+                self.showToast("切换扩展状态失败")
+            }
+        }
+    }
+
+    func launchAntigravityHotInject() {
+        launchingInjector = true
+        postJSON("/api/extensions/injector/launch-debug", body: [:]) { ok, json in
+            self.launchingInjector = false
+            if ok {
+                self.showToast("Antigravity 实时热注入已连接，开关即刻生效")
+            } else {
+                self.showToast((json["error"] as? String) ?? "启动调试端口失败")
+            }
+        }
+    }
+
+    func syncAntigravityHotInject() {
+        postJSON("/api/extensions/injector/sync", body: [:]) { ok, json in
+            if ok {
+                self.showToast("已同步最新插件状态到 Antigravity")
+            } else {
+                let err = ((json["injector"] as? [String: Any])?["lastError"] as? String) ?? "未检测到 Antigravity 调试端口"
+                self.showToast(err)
+            }
+        }
+    }
+
+    func saveExternalProvider(
+        name: String,
+        kind: String,
+        baseUrl: String,
+        apiKey: String,
+        modelsText: String,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        savingExternalProvider = true
+        postJSON("/api/external-models/provider", body: [
+            "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
+            "kind": kind,
+            "baseUrl": baseUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+            "apiKey": apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            "modelsText": modelsText,
+            "autoSync": true
+        ]) { ok, json in
+            self.savingExternalProvider = false
+            if ok {
+                let synced = (json["synced"] as? Bool) ?? false
+                self.showToast(synced ? "已保存供应商并拉取模型列表" : "供应商已保存（可随时点「拉取模型」或手填模型 ID）")
+            } else {
+                self.showToast((json["error"] as? String) ?? "保存供应商失败")
+            }
+            completion?(ok)
+        }
+    }
+
+    func syncExternalProvider(id: String) {
+        postJSON("/api/external-models/provider/sync", body: ["id": id]) { ok, json in
+            if ok {
+                let count = (json["models"] as? [Any])?.count ?? 0
+                self.showToast("已同步 \(count) 个可用模型")
+            } else {
+                self.showToast((json["error"] as? String) ?? "拉取模型失败")
+            }
+        }
+    }
+
+    func deleteExternalProvider(id: String) {
+        postJSON("/api/external-models/provider/delete", body: ["id": id]) { ok, _ in
+            if ok { self.showToast("已移除该外部供应商") }
+        }
+    }
+
+    func updateExternalRouting(mode: String? = nil, single: ExternalModelRefItem? = nil, planner: ExternalModelRefItem? = nil, executor: ExternalModelRefItem? = nil) {
+        var body: [String: Any] = [:]
+        if let m = mode { body["mode"] = m }
+        if let s = single { body["singleModel"] = ["providerId": s.providerId, "modelId": s.modelId] }
+        if let p = planner { body["plannerModel"] = ["providerId": p.providerId, "modelId": p.modelId] }
+        if let e = executor { body["executorModel"] = ["providerId": e.providerId, "modelId": e.modelId] }
+        postJSON("/api/external-models/routing", body: body) { ok, _ in
+            if ok { self.showToast("外脑模型路由已更新并同步至 Antigravity") }
+        }
+    }
+
+    func refreshTelemetry() {
+        lastTelemetryFetchAt = Date()
+        guard let url = URL(string: "\(adminBase)/api/telemetry/overview") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4.0
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let self, let data,
+                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let decoded = try? JSONDecoder().decode(TelemetryOverviewResponse.self, from: data) else { return }
+            DispatchQueue.main.async {
+                self.agTelemetry = decoded.telemetry
+            }
+        }.resume()
+    }
+
+    func searchTranscripts(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            DispatchQueue.main.async { self.transcriptHits = [] }
+            return
+        }
+        guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "\(adminBase)/api/telemetry/search?q=\(encoded)&limit=12") else { return }
+        searchingTranscripts = true
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5.0
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            DispatchQueue.main.async { self?.searchingTranscripts = false }
+            guard let self, let data,
+                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let decoded = try? JSONDecoder().decode(TranscriptSearchResponse.self, from: data) else { return }
+            DispatchQueue.main.async {
+                self.transcriptHits = decoded.hits
+            }
+        }.resume()
     }
 
     func installAntigravitySkill() {
@@ -1195,19 +1888,24 @@ final class MCPStore: ObservableObject {
     func copyGeminiWakeupPrompt(openGemini: Bool = false) {
         let folder = driveBridgeFolderName.isEmpty ? "MacRemoteMCP-Queue" : driveBridgeFolderName
         let useEmailTrigger = queueNotifyEnabled && queueNotifyHasPass
+        let sender = queueNotifyGmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effRec = queueNotifyEffectiveRecipient.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filterClause = (!sender.isEmpty && sender.lowercased() != effRec.lowercased())
+            ? "同时请帮我建一条 Gmail 过滤器：把来自 \(sender) 且主题含 \"[MCP-QUEUE]\" 的邮件设为绝不归类为垃圾邮件。"
+            : ""
         let prompt: String
         if useEmailTrigger {
             if driveBridgeMode == "drive" {
                 prompt = """
-                请帮我创建一个 Gmail 自动触发的定时任务：每当收到主题包含 "[MCP-QUEUE]" 的新邮件时，从邮件中提取 Task ID，读取 Google Drive 中「\(folder)/inbox/<taskId>.md」里的任务要求并完成执行，完成后以 application/json 格式在 Google Drive 的「\(folder)/outbox/」创建「<taskId>-result.json」（包含 summary 与 resultMarkdown 字段）。
+                \(filterClause)请帮我创建一个 Gmail 自动触发的定时任务：每当收到主题包含 "[MCP-QUEUE]" 的新邮件时，从邮件中提取 Task ID，读取 Google Drive 中「\(folder)/inbox/<taskId>.md」里的任务要求并完成执行，完成后以 application/json 格式在 Google Drive 的「\(folder)/outbox/」创建「<taskId>-result.json」（包含 summary 与 resultMarkdown 字段）。
                 """
             } else if driveBridgeMode == "hybrid" {
                 prompt = """
-                请帮我创建一个 Gmail 自动触发的定时任务：每当收到主题包含 "[MCP-QUEUE]" 的新邮件时，优先通过 Local Bridge 调用 queue_claim_task 领取待办任务、定期调用 queue_update_progress 上报实时进度、完成后调用 queue_complete_task 写回结果；若本机隧道暂不可达，则直接读取 Google Drive「\(folder)/inbox/<taskId>.md」并以 application/json 格式写入「\(folder)/outbox/<taskId>-result.json」（含 summary 与 resultMarkdown）。
+                \(filterClause)请帮我创建一个 Gmail 自动触发的定时任务：每当收到主题包含 "[MCP-QUEUE]" 的新邮件时，优先通过 Local Bridge 调用 queue_claim_task 领取待办任务、定期调用 queue_update_progress 上报实时进度、完成后调用 queue_complete_task 写回结果；若本机隧道暂不可达，则直接读取 Google Drive「\(folder)/inbox/<taskId>.md」并以 application/json 格式写入「\(folder)/outbox/<taskId>-result.json」（含 summary 与 resultMarkdown）。
                 """
             } else {
                 prompt = """
-                请帮我创建一个 Gmail 自动触发的定时任务：每当收到主题包含 "[MCP-QUEUE]" 的新邮件时，立即通过 Local Bridge 调用 queue_claim_task 领取本地待办任务；执行过程中定期调用 queue_update_progress 上报实时进度到 Mac 悬浮窗；完成后调用 queue_complete_task 将完整 Markdown 结果写回本地 outbox。
+                \(filterClause)请帮我创建一个 Gmail 自动触发的定时任务：每当收到主题包含 "[MCP-QUEUE]" 的新邮件时，立即通过 Local Bridge 调用 queue_claim_task 领取本地待办任务；执行过程中定期调用 queue_update_progress 上报实时进度到 Mac 悬浮窗；完成后调用 queue_complete_task 将完整 Markdown 结果写回本地 outbox。
                 """
             }
         } else {
@@ -1229,7 +1927,20 @@ final class MCPStore: ObservableObject {
         NSPasteboard.general.setString(prompt, forType: .string)
         if openGemini {
             openURL("https://gemini.google.com/app")
-            showToast(useEmailTrigger ? "已复制即时唤醒指令并打开 Gemini，直接粘贴发送即可" : "已复制每小时定时巡检指令并打开 Gemini，直接粘贴发送即可")
+            onShowGuide?(
+                GuideHudConfig(
+                    title: useEmailTrigger ? "启用 Gemini 即时唤醒" : "启用 Gemini 定时巡检",
+                    steps: [
+                        "在 Gemini 输入框直接按 ⌘V 粘贴指令并发送",
+                        useEmailTrigger
+                            ? "等待 Gemini 回复已创建邮件触发任务（及过滤器）即永久生效"
+                            : "等待 Gemini 回复已创建每小时定时巡检任务即永久生效"
+                    ],
+                    copyLabel: "重新复制指令",
+                    copyValue: prompt
+                )
+            )
+            showToast(useEmailTrigger ? "已复制即时唤醒指令并弹出右上角指引" : "已复制每小时定时巡检指令并弹出右上角指引")
         } else {
             showToast(useEmailTrigger ? "已复制 Gmail 即时唤醒指令，粘贴发给 Gemini 一次即可生效" : "已复制每小时定时巡检指令，粘贴发给 Gemini 一次即可自动领单")
         }
@@ -1771,6 +2482,10 @@ struct MainAppWindowView: View {
     @State private var draftNotifyEnabled: Bool = false
     @State private var draftNotifyGmail: String = ""
     @State private var draftNotifyPass: String = ""
+    @State private var draftNotifyRecipient: String = ""
+    @State private var draftNotifySmtpHost: String = ""
+    @State private var draftNotifySmtpPort: String = "465"
+    @State private var showNotifyAdvanced: Bool = false
     @State private var asyncCollabExpanded: Bool = false
     @State private var syncedNotifyOnce = false
     @State private var syncedPolicyOnce = false
@@ -1802,37 +2517,52 @@ struct MainAppWindowView: View {
     @State private var expandedHandoffProjectId: String? = nil
     @State private var chatTitleInput = ""
     @State private var chatUrlInput = ""
+    @State private var showExperimentalRiskConfirm = false
+    @State private var experimentalRiskChecked = false
+    @State private var newSessionLabelInput = ""
+    @State private var transcriptSearchQuery = ""
+    @State private var externalModelsExpanded = false
+    @State private var newProvKind = "openai"
+    @State private var newProvName = ""
+    @State private var newProvUrl = ""
+    @State private var newProvKey = ""
+    @State private var newProvModels = ""
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            // Layer 1: Pure, Unmuddied Frosted Glass Window Canvas (毛玻璃)
-            PureFrostedBackdrop(material: .hudWindow)
-                .ignoresSafeArea()
+            // Layer 1: Native Hardware-Accelerated macOS Sidebar Material (same fast-path as Finder/System Settings; 120Hz drag)
+            ZStack {
+                PureFrostedBackdrop(material: .sidebar)
+                Color(nsColor: .windowBackgroundColor).opacity(0.45)
+                    .allowsHitTesting(false)
+            }
+            .ignoresSafeArea()
 
             VStack(spacing: 0) {
                 // Floating Header Bar with True Liquid Glass Navigation Pill (液态玻璃)
-                HStack(spacing: DS.lg) {
-                    Spacer().frame(width: 60)
+                HStack(spacing: DS.sm) {
+                    Spacer().frame(width: 56)
 
-                    HStack(spacing: DS.sm) {
+                    HStack(spacing: 6) {
                         Circle()
-                            .fill(!store.connected ? Color.secondary.opacity(0.5) : (store.paused ? Color.red.opacity(0.85) : Color.green.opacity(0.85)))
+                            .fill(!store.connected ? Color.secondary.opacity(0.5) : (store.paused ? Color.red.opacity(0.85) : DS.accentGreen))
                             .frame(width: 7, height: 7)
                         Text("Mac Remote MCP")
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .tracking(-0.2)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     LiquidSegmentBar(
                         options: MainTab.allCases,
                         selection: $selectedTab,
                         label: { $0.rawValue }
                     )
-                    .frame(width: 328)
+                    .frame(width: 312)
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     Button {
                         if store.tunnelStatus.isOffline && !store.tunnelDomain.isEmpty {
@@ -1846,10 +2576,11 @@ struct MainAppWindowView: View {
                                 .fill(store.tunnelStatus.dotColor)
                                 .frame(width: 6, height: 6)
                             Text(store.tunnelStatus.shortLabel)
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(store.tunnelStatus.isOffline ? Color.red.opacity(0.9) : Color.secondary)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(
                             Capsule(style: .continuous)
@@ -1869,33 +2600,31 @@ struct MainAppWindowView: View {
                         Text(store.paused ? "恢复" : "暂停")
                     }
                     .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                    .fixedSize(horizontal: true, vertical: false)
                 }
-                .padding(.horizontal, DS.xl)
+                .padding(.horizontal, DS.lg)
                 .padding(.top, DS.lg)
                 .padding(.bottom, DS.md)
 
                 Divider().opacity(0.18)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: DS.xl) {
-                        switch selectedTab {
-                        case .setup:
-                            progressiveSetupView
-                        case .workspaces:
-                            workspacesView
-                        case .security:
-                            securityView
-                        case .activity:
-                            credentialsAndAuditView
-                        }
+                // Keep-Alive 4-Tab Stack with directional horizontal glide matching the top LiquidSegmentBar flow
+                let activeIdx = MainTab.allCases.firstIndex(of: selectedTab) ?? 0
+                ZStack {
+                    tabScrollCanvas(tabIndex: 0, activeIndex: activeIdx) {
+                        progressiveSetupView
                     }
-                    .padding(.horizontal, DS.xxl)
-                    .padding(.top, DS.xl)
-                    .padding(.bottom, DS.md)
-                    .frame(maxWidth: 720, alignment: .leading)
-                    .frame(maxWidth: .infinity)
+                    tabScrollCanvas(tabIndex: 1, activeIndex: activeIdx) {
+                        workspacesView
+                    }
+                    tabScrollCanvas(tabIndex: 2, activeIndex: activeIdx) {
+                        securityView
+                    }
+                    tabScrollCanvas(tabIndex: 3, activeIndex: activeIdx) {
+                        credentialsAndAuditView
+                    }
                 }
-                .scrollContentBackground(.hidden)
+                .clipped()
 
                 HStack {
                     Text("v\(store.currentVersion)")
@@ -1956,6 +2685,30 @@ struct MainAppWindowView: View {
         .onChange(of: store.queueNotifyEnabled) {
             draftNotifyEnabled = store.queueNotifyEnabled
         }
+    }
+
+    @ViewBuilder
+    private func tabScrollCanvas<Content: View>(tabIndex: Int, activeIndex: Int, @ViewBuilder content: () -> Content) -> some View {
+        let active = tabIndex == activeIndex
+        ScrollView {
+            ZStack(alignment: .topLeading) {
+                SmoothScrollEnabler(isActive: active)
+                    .frame(width: 0, height: 0)
+                VStack(alignment: .leading, spacing: DS.xl) {
+                    content()
+                }
+                .padding(.horizontal, DS.xxl)
+                .padding(.top, DS.xl)
+                .padding(.bottom, DS.md)
+                .frame(maxWidth: 720, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .opacity(active ? 1 : 0)
+        .allowsHitTesting(active)
+        .zIndex(active ? 1 : 0)
+        .animation(active ? .easeOut(duration: 0.15) : .easeOut(duration: 0.06), value: active)
     }
 
     private func syncFromStore() {
@@ -2336,20 +3089,33 @@ struct MainAppWindowView: View {
         @ViewBuilder content: @escaping () -> BodyContent
     ) -> some View {
         let isOpen = expandedStep == num
-        FrostedCard(cornerRadius: DS.rCard, padding: isOpen ? DS.xl : DS.lg, liquid: isOpen) {
-            VStack(alignment: .leading, spacing: DS.lg) {
+        FrostedCard(cornerRadius: DS.rCard, padding: 0, liquid: false) {
+            VStack(alignment: .leading, spacing: 0) {
                 Button {
                     userSelectedStep = true
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                         expandedStep = isOpen ? 0 : num
                     }
                 } label: {
                     HStack(spacing: DS.md) {
-                        Text(done ? "✓" : "0\(num)")
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(done ? Color.primary : Color.secondary)
-                            .frame(width: 26, height: 26)
-                            .background(Circle().fill(Color.primary.opacity(done ? 0.14 : 0.06)))
+                        Group {
+                            if done {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(DS.accentGreen)
+                            } else {
+                                Text("0\(num)")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(width: 26, height: 26)
+                        .background(
+                            Circle().fill(done ? DS.accentGreen.opacity(0.16) : Color.primary.opacity(0.06))
+                        )
+                        .overlay(
+                            Circle().strokeBorder(done ? DS.accentGreen.opacity(0.38) : Color.clear, lineWidth: 0.85)
+                        )
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text(title)
@@ -2364,19 +3130,32 @@ struct MainAppWindowView: View {
                             }
                         }
                         Spacer()
-                        Image(systemName: isOpen ? "chevron.up" : "chevron.down")
+                        Image(systemName: "chevron.down")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isOpen ? 180 : 0))
                     }
+                    .padding(DS.lg)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(AppleTactileRowButtonStyle())
 
-                if isOpen {
+                // Keep-alive curtain reveal: zero NSTextField teardown/recreation + smooth 120Hz height unmask & top glide
+                VStack(alignment: .leading, spacing: DS.md) {
                     Divider().opacity(0.22)
                     content()
                 }
+                .padding(.horizontal, DS.lg)
+                .padding(.bottom, DS.lg)
+                .offset(y: isOpen ? 0 : -8)
+                .opacity(isOpen ? 1 : 0)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .frame(height: isOpen ? nil : 0, alignment: .top)
+                .clipped()
+                .allowsHitTesting(isOpen)
             }
+            .clipShape(RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
         }
     }
 
@@ -2544,10 +3323,10 @@ struct MainAppWindowView: View {
             }
         }()
 
-        return FrostedCard(cornerRadius: DS.rCard, padding: DS.lg) {
-            VStack(alignment: .leading, spacing: DS.md) {
+        return FrostedCard(cornerRadius: DS.rCard, padding: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 Button {
-                    withAnimation(.easeOut(duration: 0.18)) {
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                         asyncCollabExpanded.toggle()
                     }
                 } label: {
@@ -2590,16 +3369,20 @@ struct MainAppWindowView: View {
                                 .background(Capsule().fill(Color.green.opacity(0.12)))
                         }
                         Spacer()
-                        Image(systemName: asyncCollabExpanded ? "chevron.up" : "chevron.down")
+                        Image(systemName: "chevron.down")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(asyncCollabExpanded ? 180 : 0))
                     }
+                    .padding(DS.lg)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(AppleTactileRowButtonStyle())
 
-                if asyncCollabExpanded {
-                    VStack(alignment: .leading, spacing: DS.md) {
+                // Keep-alive curtain reveal for smooth zero-rebuild expand/collapse
+                VStack(alignment: .leading, spacing: DS.md) {
+                    Divider().opacity(0.22)
                         // 1. 当前生效模式（仅已配置的通道可点亮切换，未配置置灰）
                         VStack(alignment: .leading, spacing: DS.xs) {
                             HStack(spacing: DS.sm) {
@@ -2757,15 +3540,15 @@ struct MainAppWindowView: View {
 
                         Divider().opacity(0.45)
 
-                        // 3. 自动唤醒方式（未配 Gmail 可直接用定时巡检，配了 Gmail 升级为即时唤醒）
+                        // 3. 自动唤醒方式（未配邮箱可直接用定时巡检，配任意发件邮箱升级为即时唤醒）
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(notifyReady ? "自动唤醒方式：Gmail 即时唤醒（直连与云盘共用）" : "自动唤醒方式：定时巡检兜底（可选配 Gmail 升级为即时唤醒）")
+                            Text(notifyReady ? "自动唤醒方式：邮件即时唤醒（直连与云盘共用）" : "自动唤醒方式：定时巡检兜底（可选配任意发件邮箱升级即时唤醒）")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.primary.opacity(0.85))
                             Text(
                                 notifyReady
-                                    ? "派单时自动发送 [MCP-QUEUE] 邮件即时叫醒网页版 Gemini；点击下方按钮复制指令发给 Gemini 一次即永久生效。"
-                                    : "不配 Gmail 也可自动领单：点击下方「一键配置定时巡检」复制指令发给 Gemini 一次（约每小时自动领单）；填入 Gmail 专用密码可升级为派单后即时唤醒。"
+                                    ? "派单时由自定义发件箱自动发 [MCP-QUEUE] 邮件叫醒网页版 Gemini；点击下方按钮复制指令发给 Gemini 一次即永久生效。"
+                                    : "不配发件邮箱也能每小时自动巡检；填写任意发件邮箱（QQ / 163 / Gmail 等）与 SMTP 授权码即可升级为派单后即时唤醒。"
                             )
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
@@ -2784,15 +3567,16 @@ struct MainAppWindowView: View {
                         }
 
                         VStack(alignment: .leading, spacing: DS.sm) {
+                            let authLink = smtpAuthGuideLink(for: draftNotifyGmail)
                             RecessedField(
-                                placeholder: "默认收发 Gmail 邮箱（如 name@gmail.com）",
+                                placeholder: "发件邮箱（支持 QQ / 163 / 126 / Gmail 等，自动匹配 SMTP）",
                                 text: $draftNotifyGmail
                             )
                             HStack(spacing: DS.sm) {
                                 RecessedField(
                                     placeholder: store.queueNotifyHasPass
-                                        ? "16 位应用专用密码（已保存，留空保持）"
-                                        : "16 位 Google 应用专用密码（粘贴自动去空格）",
+                                        ? "SMTP 授权码 / 专用密码（已保存，留空保持）"
+                                        : "SMTP 授权码 / 应用专用密码（粘贴自动去空格）",
                                     text: $draftNotifyPass,
                                     isSecure: true
                                 )
@@ -2807,23 +3591,115 @@ struct MainAppWindowView: View {
                                     }
                                 }
 
-                                Button("去 Google 生成 ↗") {
-                                    store.openURL("https://myaccount.google.com/apppasswords")
+                                Button(authLink.label) {
+                                    store.openURL(authLink.url)
+                                    store.onShowGuide?(
+                                        GuideHudConfig(
+                                            title: authLink.guideTitle,
+                                            steps: authLink.steps
+                                        )
+                                    )
                                 }
                                 .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
                                 .fixedSize()
                             }
+
+                            if !authLink.guide.isEmpty {
+                                Text(authLink.guide)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            // 接收邮箱状态行（自动识别 Google Drive 账号邮箱，免手填；点「修改 / 自定义 SMTP」展开）
+                            HStack(spacing: DS.sm) {
+                                let effRec = !draftNotifyRecipient.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? draftNotifyRecipient.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    : (!store.queueNotifyEffectiveRecipient.isEmpty
+                                        ? store.queueNotifyEffectiveRecipient
+                                        : store.queueNotifyDetectedRecipient)
+                                Image(systemName: effRec.isEmpty ? "envelope.badge" : "checkmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(effRec.isEmpty ? Color.secondary : Color.green.opacity(0.85))
+                                Text(
+                                    effRec.isEmpty
+                                        ? "接收唤醒的 Gemini 邮箱：未自动检测到，请点右侧填写"
+                                        : (draftNotifyRecipient.isEmpty && !store.queueNotifyDetectedRecipient.isEmpty
+                                            ? "接收邮箱（已自动识别）：\(effRec)"
+                                            : "接收邮箱：\(effRec)")
+                                )
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                Spacer()
+                                Button(showNotifyAdvanced ? "收起高级" : "修改 / 自定义 SMTP") {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        if !showNotifyAdvanced {
+                                            if draftNotifyRecipient.isEmpty && !store.queueNotifyRecipient.isEmpty {
+                                                draftNotifyRecipient = store.queueNotifyRecipient
+                                            }
+                                            if draftNotifySmtpHost.isEmpty && !store.queueNotifySmtpHost.isEmpty {
+                                                draftNotifySmtpHost = store.queueNotifySmtpHost
+                                            }
+                                            draftNotifySmtpPort = String(store.queueNotifySmtpPort)
+                                        }
+                                        showNotifyAdvanced.toggle()
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.primary.opacity(0.75))
+                            }
+
+                            if showNotifyAdvanced {
+                                VStack(alignment: .leading, spacing: DS.xs) {
+                                    RecessedField(
+                                        placeholder: "接收唤醒的 Gemini Gmail（留空则自动使用检测到的云盘账号）",
+                                        text: $draftNotifyRecipient
+                                    )
+                                    HStack(spacing: DS.sm) {
+                                        RecessedField(
+                                            placeholder: "自定义 SMTP 主机（留空自动识别，如 smtp.qq.com）",
+                                            text: $draftNotifySmtpHost
+                                        )
+                                        RecessedField(
+                                            placeholder: "端口 465",
+                                            text: $draftNotifySmtpPort
+                                        )
+                                        .frame(width: 84)
+                                    }
+                                }
+                                .padding(.top, 2)
+                            }
                         }
 
                         HStack(spacing: DS.sm) {
-                            Button(store.testingNotify ? "保存并测试中..." : "保存并测试") {
+                            let testPassed = store.queueNotifyLastTestStatus == "ok" && store.queueNotifyHasPass
+                            Button {
+                                let portNum = Int(draftNotifySmtpPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 465
                                 store.saveAndTestQueueNotify(
-                                    gmailUser: draftNotifyGmail,
-                                    appPassword: draftNotifyPass
+                                    senderEmail: draftNotifyGmail,
+                                    appPassword: draftNotifyPass,
+                                    recipientEmail: draftNotifyRecipient,
+                                    smtpHost: draftNotifySmtpHost,
+                                    smtpPort: portNum
                                 ) { ok in
                                     if ok {
                                         draftNotifyPass = ""
                                         draftNotifyEnabled = true
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if store.testingNotify {
+                                        ProgressView().controlSize(.mini)
+                                        Text("测试发信中...")
+                                    } else if testPassed {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Text("已通过 · 重新测试")
+                                    } else {
+                                        Text("保存并测试")
                                     }
                                 }
                             }
@@ -2848,28 +3724,451 @@ struct MainAppWindowView: View {
                                 HStack(spacing: 4) {
                                     Image(systemName: "doc.on.doc")
                                         .font(.system(size: 11, weight: .semibold))
-                                    Text(notifyReady ? "复制即时唤醒指令" : "复制定时巡检指令")
-                                }
-                            }
-                            .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
-
-                            Button {
-                                store.copyGeminiWakeupPrompt(openGemini: true)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "arrow.up.right.square")
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text("去 Gemini 粘贴")
+                                    Text(notifyReady ? "复制唤醒指令" : "复制巡检指令")
                                 }
                             }
                             .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
 
                             Spacer()
                         }
-                    }
-                    .padding(.top, DS.xs)
+
+                        // 常驻测试状态条（紧跟发件箱配置）
+                        if !store.queueNotifyLastTestStatus.isEmpty {
+                            let isOk = store.queueNotifyLastTestStatus == "ok"
+                            let timeStr = shortTimeLabel(store.queueNotifyLastTestAt)
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(isOk ? DS.accentGreen : Color.red)
+                                    .frame(width: 6, height: 6)
+                                Text(
+                                    isOk
+                                        ? "已于 \(timeStr) 发信测试通过（\(store.queueNotifyLastTestMessage)）"
+                                        : "\(timeStr) 测试失败：\(store.queueNotifyLastTestMessage)"
+                                )
+                                .font(.system(size: 11))
+                                .foregroundStyle(isOk ? Color.secondary : Color.red.opacity(0.9))
+                                .lineLimit(2)
+                                Spacer()
+                            }
+                        }
+
+                        // 配置完跨服务商发件邮箱后，紧跟显示 Gmail 白名单过滤规则（免手输）
+                        let savedSender = store.queueNotifyGmail.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let savedRecipient = store.queueNotifyEffectiveRecipient.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if store.queueNotifyHasPass && !savedSender.isEmpty && savedSender.lowercased() != savedRecipient.lowercased() {
+                            let filterRule = "from:\(savedSender) subject:\"\(store.queueNotifyTag)\""
+                            VStack(alignment: .leading, spacing: DS.xs) {
+                                HStack(spacing: DS.sm) {
+                                    Image(systemName: "shield.lefthalf.filled.badge.checkmark")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                    Text("防进垃圾箱（Gmail 过滤器）")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.primary.opacity(0.85))
+                                    Spacer()
+                                    Button("复制规则并前往 Gmail ↗") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(filterRule, forType: .string)
+                                        store.openURL("https://mail.google.com/mail/u/0/#settings/filters")
+                                        store.onShowGuide?(
+                                            GuideHudConfig(
+                                                title: "Gmail 防进垃圾箱指引",
+                                                steps: [
+                                                    "点击页面中间的「Create a new filter」",
+                                                    "只在「Has the words」粘贴规则（其余全部留空），点「Create filter」",
+                                                    "勾选「Never send it to Spam」，再点「Create filter」保存"
+                                                ],
+                                                copyLabel: "重新复制过滤规则",
+                                                copyValue: filterRule
+                                            )
+                                        )
+                                        store.showToast("已复制规则并弹出右上角步骤指引")
+                                    }
+                                    .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                    .fixedSize()
+                                }
+                                Text(filterRule)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                Text("打开后点「创建新过滤器」→ 粘贴至「包含字词」→ 下一步勾选「绝不将其归类为垃圾邮件」即可。")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, DS.sm)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
+                                    .fill(Color.primary.opacity(0.04))
+                            )
+                        }
+
+                        Divider().opacity(0.45)
+
+                        // 4. 进阶：会话调度模式（安全半自动 与 实验性全自动 并排放置，由用户自主决定）
+                        VStack(alignment: .leading, spacing: DS.xs) {
+                            HStack(spacing: DS.sm) {
+                                Text("会话调度模式")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.primary.opacity(0.85))
+
+                                HStack(spacing: 3) {
+                                    transportModePill(
+                                        title: "安全半自动（推荐）",
+                                        selected: store.dispatchMode == "safe_semi_auto",
+                                        enabled: true,
+                                        disabledHint: ""
+                                    ) {
+                                        showExperimentalRiskConfirm = false
+                                        store.setDispatchMode("safe_semi_auto")
+                                    }
+                                    transportModePill(
+                                        title: "实验性全自动（风险）",
+                                        selected: store.dispatchMode == "experimental_auto",
+                                        enabled: true,
+                                        disabledHint: ""
+                                    ) {
+                                        if store.experimentalRiskAccepted {
+                                            store.setDispatchMode("experimental_auto", riskAccepted: true)
+                                        } else {
+                                            withAnimation(.easeOut(duration: 0.16)) {
+                                                showExperimentalRiskConfirm = true
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.primary.opacity(0.06))
+                                )
+                                Spacer()
+                            }
+
+                            Text(
+                                store.dispatchMode == "experimental_auto"
+                                    ? "实验性模式已启用：检测到新会话时允许尝试浏览器自动开户，其余步骤走原生队列与 MCP。"
+                                    : "纯原生零风控：点击按钮自动复制口令并跳转 Gemini，切页后仅需 ⌘V + 回车即激活专属调度 Task。"
+                            )
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+
+                            if showExperimentalRiskConfirm && store.dispatchMode != "experimental_auto" {
+                                VStack(alignment: .leading, spacing: DS.xs) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(Color.orange)
+                                        Text("风险提示：自动化操作 gemini.google.com 网页端违反 Google 服务条款，可能触发主力账号风控锁定，建议仅在非主力测试账号开启。")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.primary.opacity(0.85))
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    HStack(spacing: DS.sm) {
+                                        Toggle("我已了解条款与风控风险并自行承担", isOn: $experimentalRiskChecked)
+                                            .toggleStyle(.checkbox)
+                                            .font(.system(size: 11))
+                                        Spacer()
+                                        Button("取消") {
+                                            showExperimentalRiskConfirm = false
+                                            experimentalRiskChecked = false
+                                        }
+                                        .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                        Button("确认开启") {
+                                            store.setDispatchMode("experimental_auto", riskAccepted: true)
+                                            showExperimentalRiskConfirm = false
+                                        }
+                                        .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+                                        .disabled(!experimentalRiskChecked)
+                                    }
+                                }
+                                .padding(DS.sm)
+                                .background(
+                                    RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
+                                        .fill(Color.orange.opacity(0.08))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
+                                                .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75)
+                                        )
+                                )
+                            }
+                        }
+
+                        // 5. 专属会话调度器（按项目/专题隔离上下文，避免长会话撞上限）
+                        VStack(alignment: .leading, spacing: DS.xs) {
+                            HStack(spacing: DS.sm) {
+                                Text("专属会话调度器")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.primary.opacity(0.85))
+                                if store.dispatchRotateCount > 0 {
+                                    Text("\(store.dispatchRotateCount) 个建议换代")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(Color.red.opacity(0.9))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.red.opacity(0.12)))
+                                } else if store.dispatchWarningCount > 0 {
+                                    Text("\(store.dispatchWarningCount) 个会话偏长")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(Color.orange.opacity(0.9))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.orange.opacity(0.12)))
+                                }
+                                Spacer()
+                            }
+
+                            Text("给某个项目单独绑定一条干净的 Gemini Web Task（填项目短名即可，留空则用默认路由），避免和日常开发混在同一条长会话里。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+
+                            HStack(spacing: DS.sm) {
+                                RecessedField(
+                                    placeholder: "项目/专题短名（如：南信3DGS；留空默认「\(store.projects.first?.name ?? "default")」）",
+                                    text: $newSessionLabelInput
+                                )
+                                Button("复制并前往 Gemini ↗") {
+                                    let typed = newSessionLabelInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let resolved = typed.isEmpty ? (store.projects.first?.name ?? "default") : typed
+                                    store.bindSessionAndOpen(agSessionId: resolved, label: resolved)
+                                    newSessionLabelInput = ""
+                                }
+                                .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                .fixedSize()
+                            }
+
+                            if !store.projects.isEmpty {
+                                HStack(spacing: 6) {
+                                    Text("快捷点选：")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                    ForEach(store.projects.prefix(4)) { proj in
+                                        Button(proj.name) {
+                                            store.bindSessionAndOpen(agSessionId: proj.name, label: proj.name)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                                    }
+                                    Spacer()
+                                }
+                            }
+
+                            if !store.dispatchSessions.isEmpty {
+                                VStack(spacing: 6) {
+                                    ForEach(store.dispatchSessions.prefix(5)) { item in
+                                        let dotColor: Color = item.health == "rotate"
+                                            ? .red
+                                            : (item.health == "warn" ? .orange : (item.status == "active" ? DS.accentGreen : .secondary))
+                                        HStack(spacing: DS.sm) {
+                                            Circle()
+                                                .fill(dotColor)
+                                                .frame(width: 7, height: 7)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                HStack(spacing: 6) {
+                                                    Text(item.label)
+                                                        .font(.system(size: 12, weight: .medium))
+                                                        .lineLimit(1)
+                                                    Text(item.routeKey)
+                                                        .font(.system(size: 10.5, design: .monospaced))
+                                                        .foregroundStyle(.secondary)
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 1)
+                                                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                                                }
+                                                Text(item.healthReason)
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(item.health == "rotate" ? Color.red.opacity(0.9) : .secondary)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer()
+                                            if item.status == "pending_bind" {
+                                                Button("激活并前往 ↗") {
+                                                    store.bindSessionAndOpen(agSessionId: item.agSessionId, label: item.label)
+                                                }
+                                                .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                                .fixedSize()
+                                            } else {
+                                                Button("换代 v\(item.generation + 1) ↗") {
+                                                    store.rotateSessionAndOpen(agSessionId: item.agSessionId)
+                                                }
+                                                .buttonStyle(AppleGlassButtonStyle(primary: item.health == "rotate", compact: true))
+                                                .fixedSize()
+                                            }
+                                        }
+                                        .padding(.horizontal, DS.sm)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
+                                                .fill(Color.primary.opacity(0.04))
+                                        )
+                                    }
+                                }
+                            }
+                        }
                 }
+                .padding(.horizontal, DS.lg)
+                .padding(.bottom, DS.lg)
+                .offset(y: asyncCollabExpanded ? 0 : -8)
+                .opacity(asyncCollabExpanded ? 1 : 0)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .frame(height: asyncCollabExpanded ? nil : 0, alignment: .top)
+                .clipped()
+                .allowsHitTesting(asyncCollabExpanded)
             }
+            .clipShape(RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
+        }
+    }
+
+    private func shortTimeLabel(_ iso: String) -> String {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let date = parser.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+        guard let d = date else { return "刚刚" }
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        return df.string(from: d)
+    }
+
+    private func smtpAuthGuideLink(for email: String) -> (label: String, url: String, guide: String, guideTitle: String, steps: [String]) {
+        let cleaned = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let domain = cleaned.components(separatedBy: "@").last ?? ""
+        switch domain {
+        case "qq.com", "foxmail.com":
+            return (
+                "获取 QQ 授权码 ↗",
+                "https://wx.mail.qq.com/",
+                "扫码登录后：点右上角「设置」→「账号与安全」→ 开启 POP3/SMTP 服务并复制 16 位授权码",
+                "获取 QQ / Foxmail 授权码",
+                [
+                    "微信或 QQ 扫码登录网页版邮箱",
+                    "点右上角「设置」→「账号与安全」",
+                    "开启 POP3/SMTP 服务，复制 16 位授权码返回粘贴"
+                ]
+            )
+        case "163.com":
+            return (
+                "获取 163 授权码 ↗",
+                "https://mail.163.com/",
+                "登录后：点「设置」→「POP3/SMTP/IMAP」→ 开启服务并新增客户端授权密码",
+                "获取 163 邮箱授权码",
+                [
+                    "登录 163 网页版邮箱",
+                    "点顶部「设置」→「POP3/SMTP/IMAP」",
+                    "开启 IMAP/SMTP 服务并新增授权密码，复制返回粘贴"
+                ]
+            )
+        case "126.com":
+            return (
+                "获取 126 授权码 ↗",
+                "https://mail.126.com/",
+                "登录后：点「设置」→「POP3/SMTP/IMAP」→ 开启服务并新增客户端授权密码",
+                "获取 126 邮箱授权码",
+                [
+                    "登录 126 网页版邮箱",
+                    "点顶部「设置」→「POP3/SMTP/IMAP」",
+                    "开启 IMAP/SMTP 服务并新增授权密码，复制返回粘贴"
+                ]
+            )
+        case "yeah.net":
+            return (
+                "获取 Yeah 授权码 ↗",
+                "https://mail.yeah.net/",
+                "登录后：点「设置」→「POP3/SMTP/IMAP」→ 开启服务并新增客户端授权密码",
+                "获取 Yeah 邮箱授权码",
+                [
+                    "登录 Yeah 网页版邮箱",
+                    "点顶部「设置」→「POP3/SMTP/IMAP」",
+                    "开启 IMAP/SMTP 服务并新增授权密码，复制返回粘贴"
+                ]
+            )
+        case "sina.com", "sina.cn":
+            return (
+                "获取新浪授权码 ↗",
+                "https://mail.sina.com.cn/",
+                "登录后：点「设置」→「账户」→「POP/SMTP 设置」开启并获取客户端授权码",
+                "获取新浪邮箱授权码",
+                [
+                    "登录新浪网页版邮箱",
+                    "点右上角「设置」→「账户」→「POP/SMTP 设置」",
+                    "开启服务并复制客户端授权码返回粘贴"
+                ]
+            )
+        case "aliyun.com":
+            return (
+                "打开阿里邮箱 ↗",
+                "https://mail.aliyun.com/",
+                "登录后：点「设置」→「账户与安全」→ 开启三方客户端安全密码",
+                "获取阿里邮箱授权码",
+                [
+                    "登录阿里网页版邮箱",
+                    "点右上角「设置」→「账户与安全」",
+                    "开启三方客户端安全密码并复制返回粘贴"
+                ]
+            )
+        case "feishu.cn", "larksuite.com":
+            return (
+                "飞书邮箱设置 ↗",
+                "https://www.feishu.cn/",
+                "在飞书「邮箱设置 → 第三方客户端登录」中开启并生成专用密码",
+                "获取飞书邮箱专用密码",
+                [
+                    "打开飞书邮箱「设置」",
+                    "进入「第三方客户端登录」",
+                    "生成并复制专用密码返回粘贴"
+                ]
+            )
+        case "outlook.com", "hotmail.com", "live.com":
+            return (
+                "获取微软应用密码 ↗",
+                "https://account.live.com/proofs/Manage",
+                "在「高级安全选项 → 应用密码」中创建并复制专用密码",
+                "获取微软应用密码",
+                [
+                    "登录 Microsoft 账户安全页",
+                    "找到「应用密码（App passwords）」并新建密码",
+                    "复制生成的密码返回 App 粘贴"
+                ]
+            )
+        case "icloud.com", "me.com":
+            return (
+                "获取 Apple 专用密码 ↗",
+                "https://appleid.apple.com/account/manage",
+                "在「登录和安全 → App 专用密码」中生成并复制密码",
+                "获取 Apple App 专用密码",
+                [
+                    "登录 Apple 账户管理页",
+                    "进入「登录和安全」→「App 专用密码」",
+                    "生成新密码并复制返回 App 粘贴"
+                ]
+            )
+        case "gmail.com", "googlemail.com", "":
+            return (
+                "Google 专用密码 ↗",
+                "https://myaccount.google.com/apppasswords",
+                "开启 Google 两步验证后，直接在该页面创建 16 位应用专用密码",
+                "获取 Google 16 位专用密码",
+                [
+                    "确认已开启 Google 两步验证并登录",
+                    "在应用名称栏输入 Mac Remote MCP 后点「创建」",
+                    "复制弹出的 16 位密码返回 App 粘贴（自动去空格）"
+                ]
+            )
+        default:
+            let hostUrl = domain.isEmpty ? "https://myaccount.google.com/apppasswords" : "https://mail.\(domain)"
+            return (
+                "打开邮箱后台 ↗",
+                hostUrl,
+                "请在邮箱网页端「设置 → POP3/IMAP/SMTP」中开启 SMTP 并生成客户端授权码",
+                "获取 SMTP 客户端授权码",
+                [
+                    "登录你的邮箱网页端后台",
+                    "在「设置 → POP3/IMAP/SMTP」中开启 SMTP 服务",
+                    "生成并复制客户端授权码返回 App 粘贴"
+                ]
+            )
         }
     }
 
@@ -3278,6 +4577,205 @@ struct MainAppWindowView: View {
                 }
             }
 
+            if let tel = store.agTelemetry {
+                FrostedCard(cornerRadius: DS.rCard, padding: DS.lg) {
+                    VStack(alignment: .leading, spacing: DS.md) {
+                        HStack {
+                            Text("Antigravity 本地用量看板")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text(tel.available ? "已扫描 \(tel.scannedSessions) 个会话" : "未检测到本地记录")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            Spacer()
+                            Button("刷新") {
+                                store.refreshTelemetry()
+                            }
+                            .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                        }
+
+                        HStack(spacing: DS.xl) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("近 5 小时窗口")
+                                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                                Text("\(tel.window5h.turns) 轮 · ~\(tel.window5h.estimatedTokens / 1000)K tok")
+                                    .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                                Text("工具调用 \(tel.window5h.toolCalls) 次 · 约 $\(String(format: "%.2f", tel.window5h.estimatedCostUsd))")
+                                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("近 7 天周窗口")
+                                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                                Text("\(tel.windowWeekly.turns) 轮 · ~\(tel.windowWeekly.estimatedTokens / 1000)K tok")
+                                    .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                                Text("压缩 \(tel.windowWeekly.compactions) 次 · 约 $\(String(format: "%.2f", tel.windowWeekly.estimatedCostUsd))")
+                                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+
+                        // 12-week monochrome liquid-glass activity heatmap
+                        if !tel.heatmap12Weeks.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("近 12 周活跃热力图")
+                                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                                LazyVGrid(
+                                    columns: Array(repeating: GridItem(.fixed(11), spacing: 3), count: 28),
+                                    alignment: .leading,
+                                    spacing: 3
+                                ) {
+                                    ForEach(tel.heatmap12Weeks) { day in
+                                        let alpha: Double = {
+                                            switch day.level {
+                                            case 1: return 0.18
+                                            case 2: return 0.36
+                                            case 3: return 0.62
+                                            case 4: return 0.90
+                                            default: return 0.06
+                                            }
+                                        }()
+                                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                            .fill(Color.primary.opacity(alpha))
+                                            .frame(width: 11, height: 11)
+                                            .help("\(day.date)：\(day.turns) 轮 / ~\(day.tokens) tokens")
+                                    }
+                                }
+                            }
+                        }
+
+                        if !tel.anomalies.isEmpty {
+                            Divider().opacity(0.18)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("异常与长会话诊断")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                ForEach(tel.anomalies.prefix(4)) { a in
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(a.kind == "compaction" ? Color.orange : Color.secondary)
+                                            .frame(width: 6, height: 6)
+                                        Text(a.title)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .lineLimit(1)
+                                        Text(a.detail)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                    }
+                                }
+                            }
+                        }
+
+                        Divider().opacity(0.18)
+                        HStack(spacing: DS.sm) {
+                            RecessedField(placeholder: "全文检索本地 Antigravity 历史对话与代码块...", text: $transcriptSearchQuery)
+                            Button(store.searchingTranscripts ? "检索中..." : "搜索") {
+                                store.searchTranscripts(transcriptSearchQuery)
+                            }
+                            .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                            .disabled(store.searchingTranscripts)
+                        }
+                        if !store.transcriptHits.isEmpty {
+                            VStack(alignment: .leading, spacing: 5) {
+                                ForEach(store.transcriptHits.prefix(5)) { hit in
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack {
+                                            Text(hit.title)
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text("#\(hit.stepIndex)")
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(hit.snippet)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    .padding(6)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Color.primary.opacity(0.04))
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            externalModelsCard
+
+            if !store.companionExtensions.isEmpty {
+                FrostedCard(cornerRadius: DS.rCard, padding: DS.lg) {
+                    VStack(alignment: .leading, spacing: DS.md) {
+                        HStack(spacing: DS.sm) {
+                            let injConnected = store.injectorStatus?.connected ?? false
+                            Text("内置扩展中心（Antigravity 伴生插件）")
+                                .font(.system(size: 14, weight: .semibold))
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(injConnected ? DS.accentGreen : Color.secondary.opacity(0.45))
+                                    .frame(width: 6, height: 6)
+                                Text(injConnected ? "已连接实时热更新" : "未连接调试端口")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            Spacer()
+                            if injConnected {
+                                Button("立即同步") {
+                                    store.syncAntigravityHotInject()
+                                }
+                                .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                            } else {
+                                Button(store.launchingInjector ? "拉起中..." : "一键启用实时热注入") {
+                                    store.launchAntigravityHotInject()
+                                }
+                                .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+                                .disabled(store.launchingInjector)
+                            }
+                        }
+                        VStack(spacing: DS.sm) {
+                            ForEach(store.companionExtensions) { ext in
+                                HStack(spacing: DS.sm) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(ext.name)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                            if ext.phase == "beta" {
+                                                Text("Beta")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                                            }
+                                        }
+                                        Text(ext.summary)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    Spacer()
+                                    Toggle("", isOn: Binding(
+                                        get: { ext.enabled },
+                                        set: { val in store.toggleCompanionExtension(id: ext.id, enabled: val) }
+                                    ))
+                                    .toggleStyle(.switch)
+                                    .labelsHidden()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if let u = store.usage {
                 FrostedCard(cornerRadius: DS.rCard, padding: DS.lg) {
                     VStack(alignment: .leading, spacing: DS.md) {
@@ -3382,6 +4880,212 @@ struct MainAppWindowView: View {
         }
     }
 
+    private var externalModelsCard: some View {
+        let st = store.externalModelsState
+        let providers = st?.providers ?? []
+        let avail = st?.availableModels ?? []
+        let routing = st?.routing ?? ExternalRoutingItem(
+            mode: "off",
+            singleModel: ExternalModelRefItem(providerId: "", modelId: ""),
+            plannerModel: ExternalModelRefItem(providerId: "native", modelId: "Antigravity Native"),
+            executorModel: ExternalModelRefItem(providerId: "", modelId: "")
+        )
+        let modeLabel: String = routing.mode == "single"
+            ? "单模型"
+            : (routing.mode == "orchestrator" ? "Orchestrator" : "纯原生")
+
+        return FrostedCard(cornerRadius: DS.rCard, padding: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                        externalModelsExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: DS.sm) {
+                        Image(systemName: "cpu")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text("外部模型与 Magpie 网关")
+                            .font(.system(size: 14, weight: .semibold))
+                            .tracking(-0.2)
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(routing.mode == "off" ? Color.secondary.opacity(0.45) : DS.accentGreen)
+                                .frame(width: 6, height: 6)
+                            Text(modeLabel)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+
+                        Text("\(providers.count) 个供应商 · \(avail.count) 模型")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(externalModelsExpanded ? 180 : 0))
+                    }
+                    .padding(DS.lg)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(AppleTactileRowButtonStyle())
+
+                VStack(alignment: .leading, spacing: DS.md) {
+                    Divider().opacity(0.22)
+
+                    Text("100% 走合规 MCP 子代理调用，不拦截 Google 流量。本机运行 Magpie 时自动同步全部模型，无需手动配置；也可在下方保存多个自定义 URL 与 API Key，并在 Antigravity 模型下拉框直接选用。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineSpacing(2)
+
+                    // 1. 本机 Magpie 自动同步状态行（免填 URL、免点按钮）
+                    let mp = st?.magpieAuto
+                    HStack(spacing: DS.sm) {
+                        Circle()
+                            .fill((mp?.detected ?? false) ? DS.accentGreen : Color.secondary.opacity(0.4))
+                            .frame(width: 7, height: 7)
+                        Text(
+                            (mp?.detected ?? false)
+                                ? "Magpie 本机已自动同步（\(mp?.modelCount ?? 0) 个模型 · \(mp?.addr ?? "")）"
+                                : "Magpie：自动检测本机运行态（当前未检测到，运行后自动同步）"
+                        )
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.85))
+                        Spacer()
+                    }
+                    .padding(.horizontal, DS.sm)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
+                            .fill(Color.primary.opacity(0.045))
+                    )
+
+                    // 2. 已保存的多 URL 供应商列表
+                    if !providers.isEmpty {
+                        VStack(spacing: 6) {
+                            ForEach(providers) { p in
+                                HStack(spacing: DS.sm) {
+                                    Circle()
+                                        .fill(p.lastError.isEmpty ? DS.accentGreen : Color.orange)
+                                        .frame(width: 6.5, height: 6.5)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        HStack(spacing: 6) {
+                                            Text(p.name)
+                                                .font(.system(size: 12, weight: .medium))
+                                            Text(p.kind.uppercased())
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(Color.primary.opacity(0.06)))
+                                            Text("\(p.models.count) 模型")
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(p.baseUrl)
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer()
+                                    Button("拉取模型") {
+                                        store.syncExternalProvider(id: p.id)
+                                    }
+                                    .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                    .fixedSize()
+                                    Button("删除") {
+                                        store.deleteExternalProvider(id: p.id)
+                                    }
+                                    .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                    .fixedSize()
+                                }
+                                .padding(.horizontal, DS.sm)
+                                .padding(.vertical, 7)
+                                .background(
+                                    RoundedRectangle(cornerRadius: DS.rInner, style: .continuous)
+                                        .fill(Color.primary.opacity(0.04))
+                                )
+                            }
+                        }
+                    }
+
+                    Divider().opacity(0.22)
+
+                    // 3. 新增自定义 URL 供应商（无需 Magpie 时使用，支持保存多个 URL）
+                    VStack(alignment: .leading, spacing: DS.sm) {
+                        HStack(spacing: DS.xs) {
+                            Text("自定义 URL 供应商")
+                                .font(.system(size: 12, weight: .semibold))
+                            Spacer()
+                            ForEach([("openai", "OpenAI 兼容", "DeepSeek", "https://api.deepseek.com"),
+                                     ("anthropic", "Anthropic", "Anthropic", "https://api.anthropic.com"),
+                                     ("gemini", "Gemini", "Gemini API", "https://generativelanguage.googleapis.com")], id: \.0) { preset in
+                                Button(preset.1) {
+                                    newProvKind = preset.0
+                                    if newProvName.isEmpty { newProvName = preset.2 }
+                                    newProvUrl = preset.3
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule().fill(newProvKind == preset.0 ? Color.primary.opacity(0.14) : Color.primary.opacity(0.05))
+                                )
+                            }
+                        }
+                        HStack(spacing: DS.sm) {
+                            RecessedField(placeholder: "名称（如：DeepSeek / OpenRouter）", text: $newProvName)
+                                .frame(width: 170)
+                            RecessedField(placeholder: "Base URL（如：https://api.deepseek.com）", text: $newProvUrl)
+                        }
+                        HStack(spacing: DS.sm) {
+                            RecessedField(placeholder: "API Key", text: $newProvKey, isSecure: true)
+                            RecessedField(placeholder: "手动模型 ID（可选，逗号分隔）", text: $newProvModels)
+                        }
+                        HStack {
+                            Text("可反复添加多个 URL 供应商，所有模型将自动汇总至 Antigravity 输入框外脑选择器。")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(store.savingExternalProvider ? "保存中..." : "保存并拉取模型") {
+                                store.saveExternalProvider(
+                                    name: newProvName,
+                                    kind: newProvKind,
+                                    baseUrl: newProvUrl,
+                                    apiKey: newProvKey,
+                                    modelsText: newProvModels
+                                ) { ok in
+                                    if ok {
+                                        newProvKey = ""
+                                        newProvModels = ""
+                                    }
+                                }
+                            }
+                            .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+                            .disabled(store.savingExternalProvider || newProvUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                }
+                .padding(.horizontal, DS.lg)
+                .padding(.bottom, DS.lg)
+                .offset(y: externalModelsExpanded ? 0 : -8)
+                .opacity(externalModelsExpanded ? 1 : 0)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .frame(height: externalModelsExpanded ? nil : 0, alignment: .top)
+                .clipped()
+                .allowsHitTesting(externalModelsExpanded)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
+        }
+    }
+
     private func credRow(_ title: String, value: String, revealed: Binding<Bool>) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
@@ -3420,6 +5124,82 @@ final class BorderlessGlassPanel: NSPanel {
         contentView.wantsLayer = true
         contentView.layer?.backgroundColor = NSColor.clear.cgColor
         self.contentView = contentView
+    }
+}
+
+struct GuideHudView: View {
+    let config: GuideHudConfig
+    var onReturnApp: () -> Void
+    var onClose: () -> Void
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.sm) {
+            HStack(spacing: DS.xs) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(config.title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(Array(config.steps.enumerated()), id: \.offset) { idx, step in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("\(idx + 1).")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 14, alignment: .trailing)
+                        Text(step)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.primary.opacity(0.9))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            HStack(spacing: DS.sm) {
+                if let label = config.copyLabel, let val = config.copyValue, !val.isEmpty {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(val, forType: .string)
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { copied = false }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(copied ? "已复制" : label)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                }
+
+                Button {
+                    onReturnApp()
+                } label: {
+                    Text("完成 · 返回 App")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
+            }
+            .padding(.top, 2)
+        }
+        .padding(DS.lg)
+        .frame(width: 328)
+        .background(LiquidGlassSurface(cornerRadius: DS.rCard))
+        .clipShape(RoundedRectangle(cornerRadius: DS.rCard, style: .continuous))
+        .shadow(color: Color.black.opacity(0.24), radius: 20, x: 0, y: 10)
     }
 }
 
@@ -3643,6 +5423,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.onQueueUpdate = { [weak self] tasks in
             self?.syncTaskHud(tasks: tasks)
         }
+        store.onShowGuide = { [weak self] cfg in
+            self?.showGuideHud(cfg)
+        }
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
             selector: #selector(handleSystemDidWake(_:)),
@@ -3850,6 +5633,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func showGuideHud(_ config: GuideHudConfig) {
+        hudPanel?.orderOut(nil)
+        let view = GuideHudView(
+            config: config,
+            onReturnApp: { [weak self] in
+                self?.hudPanel?.orderOut(nil)
+                self?.openMainWindow()
+            },
+            onClose: { [weak self] in
+                self?.hudPanel?.orderOut(nil)
+            }
+        )
+        let hosting = NSHostingView(rootView: view)
+        hosting.layoutSubtreeIfNeeded()
+        let fitting = hosting.fittingSize
+        let panelHeight = max(144, min(260, ceil(fitting.height)))
+        let panel = BorderlessGlassPanel(
+            contentView: hosting,
+            size: NSSize(width: 348, height: panelHeight),
+            draggable: true
+        )
+        positionHudTopRight(panel)
+        panel.orderFrontRegardless()
+        self.hudPanel = panel
+    }
+
     private func showHud() {
         // Recreate fresh HUD state each time so auto-close counters reset cleanly
         hudPanel?.orderOut(nil)
@@ -3956,7 +5765,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.isOpaque = false
-        win.backgroundColor = .clear
+        win.backgroundColor = .windowBackgroundColor
         win.hasShadow = true
         win.hidesOnDeactivate = false
         win.minSize = NSSize(width: 680, height: 560)

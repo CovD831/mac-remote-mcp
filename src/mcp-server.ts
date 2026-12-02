@@ -6,6 +6,7 @@ import { registerGuiTools } from "./tools/gui.js";
 import { registerMacOSTools } from "./tools/macos.js";
 import { registerProjectTools } from "./tools/projects.js";
 import { registerQueueTools } from "./tools/queue.js";
+import { registerExternalModelTools } from "./tools/external-models.js";
 import { registerShellTools } from "./tools/shell.js";
 
 /**
@@ -66,6 +67,7 @@ export function createMcpServer(): McpServer {
   registerGuiTools(server);
   registerProjectTools(server);
   registerQueueTools(server);
+  registerExternalModelTools(server);
 
   return server;
 }

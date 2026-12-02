@@ -123,6 +123,15 @@ export function getSensitivePaths(): string[] {
     path.join(".docker", "config.json"),
     ".npmrc",
     ".pypirc",
+    // macOS TCC privacy-protected personal media & iCloud directories
+    "Pictures",
+    "Music",
+    "Movies",
+    path.join("Library", "Mobile Documents"),
+    path.join("Library", "Messages"),
+    path.join("Library", "Mail"),
+    path.join("Library", "Calendars"),
+    path.join("Library", "Contacts"),
   ];
 
   const list: string[] = [
@@ -298,6 +307,26 @@ export function classifyShellCommand(
           reason: "Command references protected sensitive credential/keychain path",
         };
       }
+    }
+    // Block broad recursive scans of home root (~, $HOME, /Users/<user>) that trigger macOS iCloud/Music/Pictures TCC prompts
+    const homeDir = path.resolve(os.homedir());
+    const escapedHome = homeDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const homeSweepRe = new RegExp(
+      `(?:^|[;&|\\s])(?:find|fd|rg|grep\\s+-[^\\s]*[rR]|ls\\s+-[^\\s]*R|du)\\b[^;&|\\n]*(?:\\s(?:~|\\$HOME|"\\$HOME"|${escapedHome})(?:\\s|/\\s|$))`,
+      "i"
+    );
+    if (homeSweepRe.test(trimmed)) {
+      return {
+        tier: "blocked",
+        reason:
+          "Blocked recursive scan of home root (~): search inside specific allowedRoots (e.g. ~/Desktop or ~/Documents) to avoid triggering macOS iCloud/Music/Pictures privacy prompts",
+      };
+    }
+    if (/(?:~|\$HOME|\/Users\/[^/\s]+)\/(?:Pictures|Music|Movies|Library\/(?:Mobile Documents|Messages|Mail|Calendars|Contacts))\b/i.test(trimmed)) {
+      return {
+        tier: "blocked",
+        reason: "Command references macOS privacy-protected personal media or iCloud directory",
+      };
     }
   }
 

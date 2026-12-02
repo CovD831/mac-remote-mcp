@@ -4,3 +4,5 @@ data/
 bin/
 .DS_Store
 *.log
+*.tmp
+.env

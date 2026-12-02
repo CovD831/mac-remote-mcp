@@ -678,7 +678,7 @@ describe("mac-remote-mcp E2E", () => {
     const storedNotify = JSON.parse(
       fs.readFileSync(path.join(tmpDataDir, "notify.json"), "utf8")
     ) as { gmailAppPassword: string };
-    assert.equal(storedNotify.gmailAppPassword, "abcdefghijklmnop");
+    assert.equal(storedNotify.gmailAppPassword, "faketestpassword0000");
 
     // 3. Re-saving with blank password preserves existing password
     const preservePassRes = await fetch(`${adminBase}/api/queue/notify-save-and-test`, {
@@ -810,5 +810,169 @@ describe("mac-remote-mcp E2E", () => {
     assert.match(syncedTask.resultSummary || "", /Drive Result/);
     assert.ok(syncedTask.resultPath && fs.existsSync(syncedTask.resultPath));
     assert.ok(!fs.existsSync(submitJson.driveFilePath), "Expected inbox file to be archived after completion");
+  });
+
+  it("12. Session dispatch dual-mode risk gate, v1->v2 rotation, telemetry overview, and extensions toggle", async () => {
+    // 1. Default mode is safe_semi_auto
+    const d0Res = await fetch(`${adminBase}/api/dispatch`);
+    assert.equal(d0Res.status, 200);
+    const d0 = (await d0Res.json()) as { ok: boolean; dispatchMode: string; experimentalRiskAccepted: boolean };
+    assert.equal(d0.ok, true);
+    assert.equal(d0.dispatchMode, "safe_semi_auto");
+
+    // 2. Rejects experimental_auto without explicit riskAccepted
+    const rejectRes = await fetch(`${adminBase}/api/dispatch/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "experimental_auto" }),
+    });
+    assert.equal(rejectRes.status, 400);
+
+    // 3. Accepts experimental_auto with riskAccepted=true, then switches back to safe_semi_auto
+    const acceptRes = await fetch(`${adminBase}/api/dispatch/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "experimental_auto", riskAccepted: true }),
+    });
+    assert.equal(acceptRes.status, 200);
+    const accJson = (await acceptRes.json()) as { ok: boolean; dispatchMode: string };
+    assert.equal(accJson.dispatchMode, "experimental_auto");
+
+    await fetch(`${adminBase}/api/dispatch/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "safe_semi_auto" }),
+    });
+
+    // 4. Bind session -> v1, then rotate -> v2
+    const bindRes = await fetch(`${adminBase}/api/dispatch/bind`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ agSessionId: "sess-nuist-01", label: "南信 3DGS" }),
+    });
+    assert.equal(bindRes.status, 200);
+    const bindJson = (await bindRes.json()) as {
+      ok: boolean;
+      record: { routeKey: string; generation: number; health: string };
+      wakeupPrompt: string;
+    };
+    assert.equal(bindJson.ok, true);
+    assert.equal(bindJson.record.generation, 1);
+    assert.match(bindJson.record.routeKey, /-v1$/);
+    assert.match(bindJson.wakeupPrompt, /queue_register_dispatcher/);
+
+    const rotRes = await fetch(`${adminBase}/api/dispatch/rotate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ agSessionId: "sess-nuist-01" }),
+    });
+    assert.equal(rotRes.status, 200);
+    const rotJson = (await rotRes.json()) as {
+      ok: boolean;
+      record: { routeKey: string; generation: number };
+      wakeupPrompt: string;
+    };
+    assert.equal(rotJson.ok, true);
+    assert.equal(rotJson.record.generation, 2);
+    assert.match(rotJson.record.routeKey, /-v2$/);
+
+    // 5. Telemetry overview & extensions toggle
+    const telRes = await fetch(`${adminBase}/api/telemetry/overview`);
+    assert.equal(telRes.status, 200);
+    const telJson = (await telRes.json()) as { ok: boolean; telemetry: { heatmap12Weeks: unknown[] } };
+    assert.equal(telJson.ok, true);
+    assert.equal(telJson.telemetry.heatmap12Weeks.length, 84);
+
+    const extRes = await fetch(`${adminBase}/api/extensions/toggle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: "ag-i18n-compact", enabled: true }),
+    });
+    assert.equal(extRes.status, 200);
+    const extJson = (await extRes.json()) as {
+      ok: boolean;
+      extensions: Array<{ id: string; enabled: boolean }>;
+    };
+    assert.equal(extJson.ok, true);
+    assert.equal(extJson.extensions.find((e) => e.id === "ag-i18n-compact")?.enabled, true);
+  });
+
+  it("13. External models multi-URL provider store, API key redaction, and single/orchestrator routing", async () => {
+    // 1. Add Magpie local gateway provider
+    const p1Res = await fetch(`${adminBase}/api/external-models/provider`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Magpie 本机",
+        kind: "magpie",
+        baseUrl: "http://127.0.0.1:47390",
+        models: ["claude-sonnet-4", "deepseek-v3"],
+        autoSync: false,
+      }),
+    });
+    assert.equal(p1Res.status, 200);
+    const p1 = (await p1Res.json()) as {
+      ok: boolean;
+      provider: { id: string; hasApiKey: boolean; apiKey?: string };
+    };
+    assert.equal(p1.ok, true);
+    assert.equal(p1.provider.apiKey, undefined);
+
+    // 2. Add a second custom OpenAI-compatible URL + API Key provider
+    const p2Res = await fetch(`${adminBase}/api/external-models/provider`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "DeepSeek 官方",
+        kind: "openai",
+        baseUrl: "https://api.deepseek.com",
+        apiKey: "sk-test-secret-12345",
+        models: ["deepseek-chat", "deepseek-reasoner"],
+        autoSync: false,
+      }),
+    });
+    assert.equal(p2Res.status, 200);
+    const p2 = (await p2Res.json()) as {
+      ok: boolean;
+      provider: { id: string; hasApiKey: boolean; apiKey?: string };
+      externalModels: { providers: Array<{ id: string; apiKey?: string }>; availableModels: unknown[] };
+    };
+    assert.equal(p2.ok, true);
+    assert.equal(p2.provider.hasApiKey, true);
+    assert.equal(p2.provider.apiKey, undefined);
+    assert.equal(p2.externalModels.providers.length, 2);
+    assert.equal(p2.externalModels.availableModels.length, 4);
+
+    // 3. Switch to Orchestrator routing (Native Planner + DeepSeek Executor)
+    const rRes = await fetch(`${adminBase}/api/external-models/routing`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: "orchestrator",
+        plannerModel: { providerId: "native", modelId: "Antigravity Native" },
+        executorModel: { providerId: p2.provider.id, modelId: "deepseek-chat" },
+      }),
+    });
+    assert.equal(rRes.status, 200);
+    const rJson = (await rRes.json()) as {
+      ok: boolean;
+      externalModels: { routing: { mode: string; executorModel: { modelId: string } } };
+    };
+    assert.equal(rJson.externalModels.routing.mode, "orchestrator");
+    assert.equal(rJson.externalModels.routing.executorModel.modelId, "deepseek-chat");
+
+    // 4. Delete provider and verify cleanup
+    const delRes = await fetch(`${adminBase}/api/external-models/provider/delete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: p2.provider.id }),
+    });
+    assert.equal(delRes.status, 200);
+    const delJson = (await delRes.json()) as {
+      ok: boolean;
+      externalModels: { providers: unknown[]; routing: { executorModel: { providerId: string } } };
+    };
+    assert.equal(delJson.externalModels.providers.length, 1);
+    assert.equal(delJson.externalModels.routing.executorModel.providerId, "");
   });
 });

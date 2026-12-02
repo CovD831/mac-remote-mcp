@@ -30,11 +30,40 @@ import {
   syncDriveOutboxIfNeeded,
 } from "./queue-drive.js";
 import {
+  getEffectiveNotifyParams,
   loadQueueNotifyConfig,
   notifyQueueTaskSubmitted,
+  recordQueueNotifyTestResult,
   saveQueueNotifyConfig,
-  sendGmailTrigger,
+  sendSmtpTrigger,
 } from "./queue-notify.js";
+import {
+  bindOrGetSessionDispatcher,
+  getDispatchOverview,
+  recordSessionDispatchSubmitted,
+  rotateSessionDispatcher,
+  setDispatchMode,
+} from "./session-dispatch.js";
+import {
+  getAntigravityTelemetryOverview,
+  searchAntigravityTranscripts,
+} from "./antigravity-telemetry.js";
+import { listCompanionExtensions, toggleCompanionExtension } from "./extensions-registry.js";
+import {
+  getInjectorStatus,
+  launchAntigravityWithDebugPort,
+  startInjectorAutoSyncLoop,
+  syncInjectedPlugins,
+} from "./antigravity-injector.js";
+import {
+  deleteExternalProvider,
+  ExternalProviderKind,
+  getExternalModelsPublicState,
+  startLocalMagpieAutoSyncLoop,
+  syncExternalProviderModels,
+  updateExternalRouting,
+  upsertExternalProvider,
+} from "./external-models.js";
 import { ApprovalMode, AuditEntry, ServerConfig, ToolGroup } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -59,7 +88,7 @@ function isLoopbackOrigin(originHeader: string | undefined): boolean {
   try {
     const u = new URL(originHeader);
     return (
-      u.protocol === "http:" &&
+      (u.protocol === "http:" || u.protocol === "https:") &&
       (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]")
     );
   } catch {
@@ -146,8 +175,20 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
       res.status(403).json({ error: "Forbidden: invalid Host header for local admin console" });
       return;
     }
+    const origin = req.get("origin");
+    if (origin && isLoopbackOrigin(origin)) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+      res.setHeader("Access-Control-Allow-Private-Network", "true");
+      if (req.method === "OPTIONS") {
+        res.status(204).end();
+        return;
+      }
+    }
     if (req.method !== "GET" && req.method !== "HEAD") {
-      if (!isLoopbackOrigin(req.get("origin")) || !isLoopbackOrigin(req.get("referer"))) {
+      if (!isLoopbackOrigin(origin) || !isLoopbackOrigin(req.get("referer"))) {
         res.status(403).json({ error: "Forbidden: cross-origin admin mutation blocked" });
         return;
       }
@@ -155,12 +196,25 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
     next();
   });
 
+  let cachedPerms: { accessibility: boolean; screenRecording: boolean; error?: string } = {
+    accessibility: false,
+    screenRecording: false,
+  };
+  let cachedPermsAt = 0;
+
   app.get("/api/state", async (_req: Request, res: Response) => {
-    const permissions = await runHelper(["check-permissions"]).catch((e) => ({
-      accessibility: false,
-      screenRecording: false,
-      error: e instanceof Error ? e.message : String(e),
-    }));
+    const nowPerm = Date.now();
+    if (nowPerm - cachedPermsAt > 15_000 || (!cachedPerms.accessibility || !cachedPerms.screenRecording)) {
+      if (nowPerm - cachedPermsAt > 4_000) {
+        cachedPermsAt = nowPerm;
+        cachedPerms = (await runHelper(["check-permissions"]).catch((e) => ({
+          accessibility: false,
+          screenRecording: false,
+          error: e instanceof Error ? e.message : String(e),
+        }))) as { accessibility: boolean; screenRecording: boolean; error?: string };
+      }
+    }
+    const permissions = cachedPerms;
     const tunnel = loadTunnelConfig();
 
     const auditAll = readAudit(500);
@@ -243,13 +297,29 @@ export function createAdminApp(config: ServerConfig, store: OAuthStore): Express
         return synced > 0 ? listQueueTasks(20) : tasks;
       })(),
       driveBridge: getDriveBridgeStatus(),
+      dispatch: getDispatchOverview(),
+      extensions: listCompanionExtensions(),
+      injector: getInjectorStatus(),
+      externalModels: getExternalModelsPublicState(),
       queueNotify: (() => {
         const n = loadQueueNotifyConfig();
+        const eff = getEffectiveNotifyParams(n);
         return {
           enabled: n.enabled,
-          gmailUser: n.gmailUser,
-          hasAppPassword: Boolean(n.gmailAppPassword),
+          gmailUser: eff.senderEmail,
+          hasAppPassword: Boolean(eff.senderPassword),
+          senderEmail: eff.senderEmail,
+          recipientEmail: n.recipientEmail,
+          detectedRecipientEmail: eff.detectedRecipientEmail,
+          effectiveRecipientEmail: eff.recipientEmail,
+          smtpHost: n.smtpHost,
+          smtpPort: n.smtpPort,
+          inferredHost: eff.inferredHost,
+          inferredProvider: eff.inferredProvider,
           subjectTag: n.subjectTag,
+          lastTestStatus: n.lastTestStatus,
+          lastTestAt: n.lastTestAt,
+          lastTestMessage: n.lastTestMessage,
         };
       })(),
       usage: {
@@ -628,13 +698,34 @@ ${progArgsXml}
     const title = String(body.title || "").trim();
     const prompt = String(body.prompt || "").trim();
     const project = typeof body.project === "string" ? body.project.trim() : undefined;
+    const agSessionId = typeof body.agSessionId === "string" ? body.agSessionId.trim() : undefined;
     const source = typeof body.source === "string" ? body.source.trim() : "antigravity";
     const skipNotify = body.skipNotify === true;
+    const rawSubTasks = Array.isArray(body.subTasks)
+      ? body.subTasks
+          .map((item) => {
+            const obj = (item || {}) as Record<string, unknown>;
+            const label = String(obj.label || obj.title || "").trim();
+            if (!label) return null;
+            return { label, status: "pending" as const };
+          })
+          .filter((v): v is { label: string; status: "pending" } => Boolean(v))
+      : undefined;
     if (!prompt) {
       res.status(400).json({ ok: false, error: "prompt is required" });
       return;
     }
-    const task = submitQueueTask({ title: title || prompt.slice(0, 40), prompt, project, source });
+    const dispatcher = recordSessionDispatchSubmitted(agSessionId, project || title);
+    const routeKey = dispatcher?.status === "active" ? dispatcher.routeKey : undefined;
+    const task = submitQueueTask({
+      title: title || prompt.slice(0, 40),
+      prompt,
+      project,
+      agSessionId,
+      routeKey,
+      source,
+      subTasks: rawSubTasks,
+    });
     const driveStatus = getDriveBridgeStatus();
     const driveRes = exportTaskToDriveInbox(task);
     let emailTriggered = false;
@@ -644,6 +735,7 @@ ${progArgsXml}
         id: task.id,
         title: task.title,
         project: task.project,
+        routeKey: task.routeKey,
         driveMode: driveStatus.mode,
         driveFolderName: driveStatus.folderName,
       });
@@ -653,6 +745,7 @@ ${progArgsXml}
     res.json({
       ok: true,
       task,
+      ...(dispatcher ? { dispatcher } : {}),
       driveMode: driveStatus.mode,
       driveExported: driveRes.exported,
       ...(driveRes.filePath ? { driveFilePath: driveRes.filePath } : {}),
@@ -663,41 +756,339 @@ ${progArgsXml}
     });
   });
 
+  app.get("/api/dispatch", (_req: Request, res: Response) => {
+    res.json({ ok: true, ...getDispatchOverview() });
+  });
+
+  app.post("/api/dispatch/mode", (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawMode = String(body.mode || "").trim();
+    if (rawMode !== "safe_semi_auto" && rawMode !== "experimental_auto") {
+      res.status(400).json({ ok: false, error: "mode must be 'safe_semi_auto' or 'experimental_auto'" });
+      return;
+    }
+    const result = setDispatchMode({
+      mode: rawMode,
+      riskAccepted: typeof body.riskAccepted === "boolean" ? body.riskAccepted : undefined,
+    });
+    if (!result.ok) {
+      res.status(400).json({ ok: false, error: result.error, ...getDispatchOverview() });
+      return;
+    }
+    res.json({ ok: true, ...getDispatchOverview() });
+  });
+
+  app.post("/api/dispatch/bind", (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const agSessionId = String(body.agSessionId || "").trim();
+    const label = typeof body.label === "string" ? body.label.trim() : undefined;
+    if (!agSessionId) {
+      res.status(400).json({ ok: false, error: "agSessionId is required" });
+      return;
+    }
+    const bound = bindOrGetSessionDispatcher({ agSessionId, label });
+    res.json({ ok: true, ...bound, overview: getDispatchOverview() });
+  });
+
+  app.post("/api/dispatch/rotate", (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const agSessionId = String(body.agSessionId || "").trim();
+    if (!agSessionId) {
+      res.status(400).json({ ok: false, error: "agSessionId is required" });
+      return;
+    }
+    const rotated = rotateSessionDispatcher(agSessionId);
+    if (!rotated.ok) {
+      res.status(404).json({ ok: false, error: rotated.error });
+      return;
+    }
+    res.json({ ...rotated, overview: getDispatchOverview() });
+  });
+
+  app.get("/api/telemetry/overview", (_req: Request, res: Response) => {
+    res.json({ ok: true, telemetry: getAntigravityTelemetryOverview() });
+  });
+
+  app.get("/api/telemetry/search", (req: Request, res: Response) => {
+    const q = String(req.query.q || "").trim();
+    const limit = Math.max(1, Math.min(40, Number(req.query.limit) || 20));
+    res.json({ ok: true, query: q, hits: searchAntigravityTranscripts(q, limit) });
+  });
+
+  app.get("/api/extensions", (_req: Request, res: Response) => {
+    res.json({ ok: true, extensions: listCompanionExtensions(), injector: getInjectorStatus() });
+  });
+
+  app.post("/api/extensions/toggle", async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const id = String(body.id || "").trim();
+    const enabled = Boolean(body.enabled);
+    const out = toggleCompanionExtension(id, enabled);
+    if (!out.ok) {
+      res.status(404).json(out);
+      return;
+    }
+    const injector = process.env.NODE_ENV === "test"
+      ? getInjectorStatus()
+      : await syncInjectedPlugins(config.adminPort);
+    res.json({ ...out, injector });
+  });
+
+  app.get("/api/extensions/injector/status", (_req: Request, res: Response) => {
+    res.json({ ok: true, injector: getInjectorStatus() });
+  });
+
+  app.post("/api/extensions/injector/sync", async (_req: Request, res: Response) => {
+    const injector = await syncInjectedPlugins(config.adminPort);
+    res.json({ ok: injector.connected, injector });
+  });
+
+  app.post("/api/extensions/injector/launch-debug", async (_req: Request, res: Response) => {
+    const result = await launchAntigravityWithDebugPort(config.adminPort, 9222);
+    res.status(result.ok ? 200 : 500).json(result);
+  });
+
+  app.options("/api/dispatch/quick-open", (_req: Request, res: Response) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    res.sendStatus(204);
+  });
+
+  app.post("/api/dispatch/quick-open", async (req: Request, res: Response) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    const body = (req.body || {}) as Record<string, unknown>;
+    const action = String(body.action || "bind").trim();
+    const agSessionId = String(body.agSessionId || "default").trim() || "default";
+    const label = String(body.label || agSessionId).trim() || agSessionId;
+
+    let prompt = "";
+    let geminiUrl = "https://gemini.google.com/app";
+    let routeKey = agSessionId;
+
+    if (action === "rotate") {
+      const rot = rotateSessionDispatcher(agSessionId);
+      if (rot.ok && rot.wakeupPrompt) {
+        prompt = rot.wakeupPrompt;
+        geminiUrl = rot.geminiUrl || geminiUrl;
+        routeKey = rot.record?.routeKey || routeKey;
+      }
+    }
+    if (!prompt) {
+      const bound = bindOrGetSessionDispatcher({ agSessionId, label });
+      prompt = bound.wakeupPrompt;
+      geminiUrl = bound.geminiUrl;
+      routeKey = bound.record.routeKey;
+    }
+
+    if (process.env.NODE_ENV !== "test") {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const cp = spawn("/usr/bin/pbcopy");
+          cp.on("error", reject);
+          cp.on("close", () => resolve());
+          cp.stdin.write(prompt);
+          cp.stdin.end();
+        });
+        await execFileAsync("/usr/bin/open", [geminiUrl], { timeout: 6000 });
+      } catch {
+        // non-fatal
+      }
+    }
+
+    res.json({ ok: true, routeKey, geminiUrl, copied: true });
+  });
+
+  app.get("/api/external-models", (_req: Request, res: Response) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.json({ ok: true, externalModels: getExternalModelsPublicState() });
+  });
+
+  app.post("/api/external-models/provider", async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawKind = String(body.kind || "openai").trim();
+    const kind: ExternalProviderKind =
+      rawKind === "magpie" || rawKind === "anthropic" || rawKind === "gemini" ? rawKind : "openai";
+    const rawModels = Array.isArray(body.models)
+      ? body.models.map((v) => String(v).trim()).filter(Boolean)
+      : typeof body.modelsText === "string"
+        ? body.modelsText
+            .split(/[\n,]+/)
+            .map((v) => v.trim())
+            .filter(Boolean)
+        : undefined;
+
+    const saved = upsertExternalProvider({
+      id: typeof body.id === "string" ? body.id : undefined,
+      name: String(body.name || ""),
+      kind,
+      baseUrl: String(body.baseUrl || ""),
+      apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
+      enabled: typeof body.enabled === "boolean" ? body.enabled : true,
+      models: rawModels,
+    });
+    if (!saved.ok || !saved.provider) {
+      res.status(400).json(saved);
+      return;
+    }
+
+    let syncResult: { ok: boolean; error?: string } | undefined;
+    if (body.autoSync !== false && process.env.NODE_ENV !== "test") {
+      syncResult = await syncExternalProviderModels(saved.provider.id);
+    }
+    if (process.env.NODE_ENV !== "test") {
+      void syncInjectedPlugins(config.adminPort);
+    }
+    res.json({
+      ok: true,
+      provider: saved.provider,
+      ...(syncResult ? { synced: syncResult.ok, syncError: syncResult.error } : {}),
+      externalModels: getExternalModelsPublicState(),
+    });
+  });
+
+  app.post("/api/external-models/provider/delete", (req: Request, res: Response) => {
+    const id = String((req.body as Record<string, unknown>)?.id || "").trim();
+    if (!id) {
+      res.status(400).json({ ok: false, error: "id is required" });
+      return;
+    }
+    const out = deleteExternalProvider(id);
+    if (process.env.NODE_ENV !== "test") {
+      void syncInjectedPlugins(config.adminPort);
+    }
+    res.json({ ok: out.ok, externalModels: out.state });
+  });
+
+  app.post("/api/external-models/provider/sync", async (req: Request, res: Response) => {
+    const id = String((req.body as Record<string, unknown>)?.id || "").trim();
+    if (!id) {
+      res.status(400).json({ ok: false, error: "id is required" });
+      return;
+    }
+    const out = await syncExternalProviderModels(id);
+    if (process.env.NODE_ENV !== "test") {
+      void syncInjectedPlugins(config.adminPort);
+    }
+    res.status(out.ok ? 200 : 500).json({
+      ok: out.ok,
+      models: out.models,
+      ...(out.error ? { error: out.error } : {}),
+      externalModels: out.state,
+    });
+  });
+
+  app.options("/api/external-models/routing", (_req: Request, res: Response) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    res.sendStatus(204);
+  });
+
+  app.post("/api/external-models/routing", (req: Request, res: Response) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    const body = (req.body || {}) as Record<string, unknown>;
+    const state = updateExternalRouting({
+      ...(typeof body.mode === "string"
+        ? { mode: body.mode as "off" | "single" | "orchestrator" }
+        : {}),
+      ...(body.singleModel && typeof body.singleModel === "object"
+        ? { singleModel: body.singleModel as { providerId: string; modelId: string } }
+        : {}),
+      ...(body.plannerModel && typeof body.plannerModel === "object"
+        ? { plannerModel: body.plannerModel as { providerId: string; modelId: string } }
+        : {}),
+      ...(body.executorModel && typeof body.executorModel === "object"
+        ? { executorModel: body.executorModel as { providerId: string; modelId: string } }
+        : {}),
+    });
+    if (process.env.NODE_ENV !== "test") {
+      void syncInjectedPlugins(config.adminPort);
+    }
+    res.json({ ok: true, externalModels: state });
+  });
+
+  startInjectorAutoSyncLoop(config.adminPort);
+  startLocalMagpieAutoSyncLoop();
+
   app.post("/api/queue/notify-config", (req: Request, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const saved = saveQueueNotifyConfig({
       enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
-      gmailUser: typeof body.gmailUser === "string" ? body.gmailUser : undefined,
-      gmailAppPassword: typeof body.gmailAppPassword === "string" ? body.gmailAppPassword : undefined,
+      senderEmail:
+        typeof body.senderEmail === "string"
+          ? body.senderEmail
+          : typeof body.gmailUser === "string"
+            ? body.gmailUser
+            : undefined,
+      senderPassword:
+        typeof body.senderPassword === "string"
+          ? body.senderPassword
+          : typeof body.gmailAppPassword === "string"
+            ? body.gmailAppPassword
+            : undefined,
+      recipientEmail: typeof body.recipientEmail === "string" ? body.recipientEmail : undefined,
+      smtpHost: typeof body.smtpHost === "string" ? body.smtpHost : undefined,
+      smtpPort: typeof body.smtpPort === "number" ? body.smtpPort : undefined,
       subjectTag: typeof body.subjectTag === "string" ? body.subjectTag : undefined,
     });
+    const eff = getEffectiveNotifyParams(saved);
     res.json({
       ok: true,
       queueNotify: {
         enabled: saved.enabled,
-        gmailUser: saved.gmailUser,
-        hasAppPassword: Boolean(saved.gmailAppPassword),
+        gmailUser: eff.senderEmail,
+        hasAppPassword: Boolean(eff.senderPassword),
+        senderEmail: eff.senderEmail,
+        recipientEmail: saved.recipientEmail,
+        detectedRecipientEmail: eff.detectedRecipientEmail,
+        effectiveRecipientEmail: eff.recipientEmail,
+        smtpHost: saved.smtpHost,
+        smtpPort: saved.smtpPort,
+        inferredHost: eff.inferredHost,
+        inferredProvider: eff.inferredProvider,
         subjectTag: saved.subjectTag,
+        lastTestStatus: saved.lastTestStatus,
+        lastTestAt: saved.lastTestAt,
+        lastTestMessage: saved.lastTestMessage,
       },
     });
   });
 
   app.post("/api/queue/notify-test", async (_req: Request, res: Response) => {
     const cfg = loadQueueNotifyConfig();
-    if (!cfg.gmailUser || !cfg.gmailAppPassword) {
-      res.status(400).json({ ok: false, error: "请先保存 Gmail 邮箱与应用专用密码" });
+    const eff = getEffectiveNotifyParams(cfg);
+    if (!eff.senderEmail || !eff.senderPassword) {
+      res.status(400).json({ ok: false, error: "请先保存发件邮箱与 SMTP 授权码" });
       return;
     }
     try {
-      await sendGmailTrigger({
-        gmailUser: cfg.gmailUser,
-        gmailAppPassword: cfg.gmailAppPassword,
+      await sendSmtpTrigger({
+        senderEmail: eff.senderEmail,
+        senderPassword: eff.senderPassword,
+        recipientEmail: eff.recipientEmail,
+        smtpHost: eff.smtpHost,
+        smtpPort: eff.smtpPort,
         subject: `${cfg.subjectTag} 测试连通性`,
-        body: "这是一封来自 Mac Remote MCP 的 Gmail SMTP 触发测试邮件。如果您收到此邮件，说明自动唤醒链路已配置成功。",
+        body: "这是一封来自 Mac Remote MCP 的 SMTP 自动唤醒测试邮件。如果您在 Gemini 账号收件箱收到此邮件，说明自动唤醒链路已配置成功。",
       });
-      res.json({ ok: true });
+      const recorded = recordQueueNotifyTestResult(true, `${eff.senderEmail} → ${eff.recipientEmail}`);
+      res.json({
+        ok: true,
+        lastTestStatus: recorded.lastTestStatus,
+        lastTestAt: recorded.lastTestAt,
+        lastTestMessage: recorded.lastTestMessage,
+      });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const recorded = recordQueueNotifyTestResult(false, errMsg);
+      res.status(500).json({
+        ok: false,
+        error: errMsg,
+        lastTestStatus: recorded.lastTestStatus,
+        lastTestAt: recorded.lastTestAt,
+        lastTestMessage: recorded.lastTestMessage,
+      });
     }
   });
 
@@ -705,82 +1096,117 @@ ${progArgsXml}
     const body = (req.body || {}) as Record<string, unknown>;
     const current = loadQueueNotifyConfig();
     const enabled = typeof body.enabled === "boolean" ? body.enabled : true;
-    const rawGmail = typeof body.gmailUser === "string" ? body.gmailUser.trim() : current.gmailUser;
+    const rawSender =
+      typeof body.senderEmail === "string"
+        ? body.senderEmail.trim()
+        : typeof body.gmailUser === "string"
+          ? body.gmailUser.trim()
+          : current.senderEmail;
     const rawPass =
-      typeof body.gmailAppPassword === "string" ? body.gmailAppPassword.replace(/\s+/g, "") : "";
+      typeof body.senderPassword === "string"
+        ? body.senderPassword.replace(/\s+/g, "")
+        : typeof body.gmailAppPassword === "string"
+          ? body.gmailAppPassword.replace(/\s+/g, "")
+          : "";
+    const rawRecipient =
+      typeof body.recipientEmail === "string" ? body.recipientEmail.trim() : current.recipientEmail;
+    const rawHost = typeof body.smtpHost === "string" ? body.smtpHost.trim() : current.smtpHost;
+    const rawPort =
+      typeof body.smtpPort === "number" && Number.isFinite(body.smtpPort) && body.smtpPort > 0
+        ? Math.floor(body.smtpPort)
+        : current.smtpPort || 465;
     const subjectTag =
       typeof body.subjectTag === "string" && body.subjectTag.trim()
         ? body.subjectTag.trim()
         : current.subjectTag || "[MCP-QUEUE]";
 
+    const buildPayload = (saved: ReturnType<typeof saveQueueNotifyConfig>) => {
+      const eff = getEffectiveNotifyParams(saved);
+      return {
+        enabled: saved.enabled,
+        gmailUser: eff.senderEmail,
+        hasAppPassword: Boolean(eff.senderPassword),
+        senderEmail: eff.senderEmail,
+        recipientEmail: saved.recipientEmail,
+        detectedRecipientEmail: eff.detectedRecipientEmail,
+        effectiveRecipientEmail: eff.recipientEmail,
+        smtpHost: saved.smtpHost,
+        smtpPort: saved.smtpPort,
+        inferredHost: eff.inferredHost,
+        inferredProvider: eff.inferredProvider,
+        subjectTag: saved.subjectTag,
+        lastTestStatus: saved.lastTestStatus,
+        lastTestAt: saved.lastTestAt,
+        lastTestMessage: saved.lastTestMessage,
+      };
+    };
+
     if (!enabled) {
       const saved = saveQueueNotifyConfig({
         enabled: false,
-        gmailUser: rawGmail,
-        ...(rawPass ? { gmailAppPassword: rawPass } : {}),
+        senderEmail: rawSender,
+        ...(rawPass ? { senderPassword: rawPass } : {}),
+        recipientEmail: rawRecipient,
+        smtpHost: rawHost,
+        smtpPort: rawPort,
         subjectTag,
       });
       res.json({
         ok: true,
         saved: true,
         tested: false,
-        queueNotify: {
-          enabled: saved.enabled,
-          gmailUser: saved.gmailUser,
-          hasAppPassword: Boolean(saved.gmailAppPassword),
-          subjectTag: saved.subjectTag,
-        },
+        queueNotify: buildPayload(saved),
       });
       return;
     }
 
-    if (!rawGmail || !rawGmail.includes("@")) {
-      res.status(400).json({ ok: false, error: "请填写有效的 Gmail 邮箱（如 name@gmail.com）" });
+    if (!rawSender || !rawSender.includes("@")) {
+      res.status(400).json({ ok: false, error: "请填写有效的发件邮箱（如 name@qq.com / name@163.com / name@gmail.com）" });
       return;
     }
-    const effectivePass = rawPass || current.gmailAppPassword;
+    const effectivePass = rawPass || current.senderPassword;
     if (!effectivePass) {
-      res.status(400).json({ ok: false, error: "请填写 16 位 Google 应用专用密码" });
+      res.status(400).json({ ok: false, error: "请填写发件邮箱的 SMTP 授权码或应用专用密码" });
       return;
     }
 
     const saved = saveQueueNotifyConfig({
       enabled: true,
-      gmailUser: rawGmail,
-      gmailAppPassword: effectivePass,
+      senderEmail: rawSender,
+      senderPassword: effectivePass,
+      recipientEmail: rawRecipient,
+      smtpHost: rawHost,
+      smtpPort: rawPort,
       subjectTag,
     });
+    const eff = getEffectiveNotifyParams(saved);
 
     try {
-      await sendGmailTrigger({
-        gmailUser: saved.gmailUser,
-        gmailAppPassword: saved.gmailAppPassword,
+      await sendSmtpTrigger({
+        senderEmail: eff.senderEmail,
+        senderPassword: eff.senderPassword,
+        recipientEmail: eff.recipientEmail,
+        smtpHost: eff.smtpHost,
+        smtpPort: eff.smtpPort,
         subject: `${saved.subjectTag} 测试连通性`,
-        body: "这是一封来自 Mac Remote MCP 的 Gmail SMTP 触发测试邮件。配置已热加载生效，提交异步任务时将自动发送唤醒邮件。",
+        body: `这是一封来自 Mac Remote MCP 的 SMTP 触发测试邮件（发件箱：${eff.senderEmail} → 接收箱：${eff.recipientEmail}）。配置已热加载生效，提交异步任务时将自动发送唤醒邮件。`,
       });
+      const recorded = recordQueueNotifyTestResult(true, `${eff.senderEmail} → ${eff.recipientEmail}`);
       res.json({
         ok: true,
         saved: true,
         tested: true,
-        queueNotify: {
-          enabled: saved.enabled,
-          gmailUser: saved.gmailUser,
-          hasAppPassword: Boolean(saved.gmailAppPassword),
-          subjectTag: saved.subjectTag,
-        },
+        queueNotify: buildPayload(recorded),
       });
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const recorded = recordQueueNotifyTestResult(false, errMsg);
       res.status(500).json({
         ok: false,
         saved: true,
         tested: false,
-        error: err instanceof Error ? err.message : String(err),
-        queueNotify: {
-          enabled: saved.enabled,
-          gmailUser: saved.gmailUser,
-          hasAppPassword: Boolean(saved.gmailAppPassword),
-          subjectTag: saved.subjectTag,
-        },
+        error: errMsg,
+        queueNotify: buildPayload(recorded),
       });
     }
   });

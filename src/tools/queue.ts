@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ensureDataDir, getDataDir } from "../config.js";
 import { archiveDriveInboxTask } from "../queue-drive.js";
+import { activateDispatcherByRouteKey, recordSessionTaskCompleted } from "../session-dispatch.js";
 import { runAuthorizedTool, textResult } from "../security.js";
 
 export interface QueueSubTask {
@@ -17,6 +18,8 @@ export interface QueueTask {
   title: string;
   prompt: string;
   project?: string;
+  agSessionId?: string;
+  routeKey?: string;
   source: string;
   status: "pending" | "running" | "completed" | "failed";
   progress: number;
@@ -71,6 +74,8 @@ export function submitQueueTask(opts: {
   title: string;
   prompt: string;
   project?: string;
+  agSessionId?: string;
+  routeKey?: string;
   source?: string;
   subTasks?: QueueSubTask[];
 }): QueueTask {
@@ -80,6 +85,8 @@ export function submitQueueTask(opts: {
     title: opts.title.trim() || "未命名委托任务",
     prompt: opts.prompt.trim(),
     ...(opts.project?.trim() ? { project: opts.project.trim() } : {}),
+    ...(opts.agSessionId?.trim() ? { agSessionId: opts.agSessionId.trim() } : {}),
+    ...(opts.routeKey?.trim() ? { routeKey: opts.routeKey.trim() } : {}),
     source: (opts.source || "local").trim(),
     status: "pending",
     progress: 0,
@@ -137,6 +144,16 @@ export function completeQueueTaskLocal(opts: {
     completedAt: now,
   };
   saveQueueTasksRaw(all);
+  if (all[idx].agSessionId || all[idx].routeKey) {
+    const startedMs = Date.parse(all[idx].createdAt);
+    const latencyMs = Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : undefined;
+    recordSessionTaskCompleted({
+      agSessionId: all[idx].agSessionId,
+      routeKey: all[idx].routeKey,
+      summary: failed ? undefined : opts.summary,
+      latencyMs,
+    });
+  }
   if (opts.mirrorToDrive !== false) {
     archiveDriveInboxTask(opts.taskId, failed ? undefined : opts.resultMarkdown);
   }
@@ -315,6 +332,49 @@ export function registerQueueTools(server: McpServer): void {
                 taskId,
                 status: done.task.status,
                 resultPath: done.resultPath,
+              },
+              null,
+              2
+            )
+          );
+        }
+      );
+    }
+  );
+
+  server.registerTool(
+    "queue_register_dispatcher",
+    {
+      title: "Register Active Web Task Dispatcher",
+      description:
+        "Activate a dedicated Gemini Web Task dispatcher routeKey in local Mac Remote MCP and immediately return any pending tasks queued for that route (激活专属网页版调度路由并检查待办任务).",
+      inputSchema: {
+        routeKey: z.string().min(1).describe("Versioned dispatcher routeKey, e.g. 'nuist-v1' or 'avatar-v2'"),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    async ({ routeKey }, extra) => {
+      return runAuthorizedTool(
+        {
+          tool: "queue_register_dispatcher",
+          summary: `Activate dispatcher route ${routeKey}`,
+          tier: "safe_write",
+          context: { clientId: extra.authInfo?.clientId },
+        },
+        async () => {
+          const activated = activateDispatcherByRouteKey(routeKey.trim());
+          const all = loadQueueTasksRaw();
+          const pendingForRoute = all.filter(
+            (t) => t.status === "pending" && (!t.routeKey || t.routeKey === routeKey.trim())
+          );
+          return textResult(
+            JSON.stringify(
+              {
+                ok: true,
+                activated: Boolean(activated),
+                dispatcher: activated,
+                pendingCount: pendingForRoute.length,
+                pendingTasks: pendingForRoute.slice(0, 10),
               },
               null,
               2
