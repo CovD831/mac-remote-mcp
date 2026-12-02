@@ -142,7 +142,8 @@ fi
 npm run build:ts
 ok "TypeScript 编译完成"
 
-if [[ "$FORCE_BUILD" == "true" || ! -d "/Applications/Mac Remote MCP.app" || "${PROJECT_DIR}/native/mac_remote_mcp_app.swift" -nt "/Applications/Mac Remote MCP.app/Contents/MacOS/MacRemoteMCP" ]]; then
+APP_BIN="/Applications/Mac Remote MCP.app/Contents/MacOS/MacRemoteMCP"
+if [[ "$FORCE_BUILD" == "true" || ! -d "/Applications/Mac Remote MCP.app" || ! -f "$APP_BIN" || -n "$(find "${PROJECT_DIR}/native/MacRemoteMCPApp" -name '*.swift' -newer "$APP_BIN" 2>/dev/null | head -n 1)" ]]; then
   npm run build:app
   ok "原生应用 /Applications/Mac Remote MCP.app 构建完成"
 else

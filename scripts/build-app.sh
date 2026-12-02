@@ -13,12 +13,13 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 echo "▸ 正在编译原生 macOS 应用 (${APP_NAME}.app)..."
-swiftc -O "${PROJECT_DIR}/native/mac_remote_mcp_app.swift" \
+swiftc -O "${PROJECT_DIR}/native/MacRemoteMCPApp"/*.swift \
   -o "${MACOS_DIR}/MacRemoteMCP" \
   -framework Cocoa \
   -framework SwiftUI \
   -framework ApplicationServices \
-  -framework CoreGraphics
+  -framework CoreGraphics \
+  -framework QuartzCore
 
 # Generate a clean Apple-style squircle app icon (.icns) using Swift + iconutil
 ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
