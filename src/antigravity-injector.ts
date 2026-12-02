@@ -29,8 +29,10 @@ export interface InjectorStatus {
   lastError: string;
 }
 
+export const COMPANION_RUNTIME_VERSION = 3;
+
 export interface CompanionStatePayload {
-  version: 2;
+  version: 3;
   adminPort: number;
   companionToken: string;
   enabledIds: string[];
@@ -304,7 +306,7 @@ export function buildCompanionStatePayload(
   const pendingQueueCount = listQueueTasks(30).filter((t) => t.status === "pending").length;
 
   return {
-    version: 2,
+    version: COMPANION_RUNTIME_VERSION,
     adminPort,
     companionToken: effectiveToken,
     enabledIds,
@@ -321,19 +323,22 @@ export function buildCompanionStatePayload(
 }
 
 /**
- * Generates an idempotent v2 DOM runtime with strictly zero markup string assignment.
- * Every node is built via document.createElement / createElementNS / textContent.
+ * Generates an idempotent v3 DOM runtime with strictly zero markup string assignment.
+ * Anchors inside Antigravity 2.0's .agy-composer-footer right after the native model selector,
+ * matches DESIGN.md Apple minimalist frosted styling, and never drifts to window edges.
  */
 export function buildCompanionRuntimeBootstrapScript(): string {
   return `(() => {
-  if (window.__mrmCompanion && window.__mrmCompanion.version === 2) {
+  const TARGET_VERSION = ${COMPANION_RUNTIME_VERSION};
+  if (window.__mrmCompanion && window.__mrmCompanion.version === TARGET_VERSION) {
     return "already_mounted";
   }
   if (window.__mrmCompanion && typeof window.__mrmCompanion.unmount === "function") {
     try { window.__mrmCompanion.unmount(); } catch {}
   }
 
-  const STYLE_ID = "mac-remote-mcp-style-v2";
+  const STYLE_ID = "mac-remote-mcp-style-v3";
+  const LEGACY_STYLE_IDS = ["mac-remote-mcp-style-v2", "mac-remote-mcp-style-v1"];
   const BAR_ID = "mac-remote-mcp-bar";
   const EXT_BTN_ID = "mac-remote-mcp-ext-btn";
   const CTX_BTN_ID = "mac-remote-mcp-ctx-btn";
@@ -342,6 +347,7 @@ export function buildCompanionRuntimeBootstrapScript(): string {
   const CTX_POP_ID = "mac-remote-mcp-ctx-pop";
   const TOAST_ID = "mac-remote-mcp-toast";
   const SVG_NS = "http://www.w3.org/2000/svg";
+  const CAT_COLORS = ["#0a84ff", "#bf5af2", "#30d158", "#ff9f0a", "#64d2ff"];
 
   let currentState = null;
   let extPopOpen = false;
@@ -349,6 +355,9 @@ export function buildCompanionRuntimeBootstrapScript(): string {
   let observer = null;
   let observerTimer = null;
   let toastTimer = null;
+  let docPointerListener = null;
+  let docKeyListener = null;
+  let winResizeListener = null;
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -357,41 +366,176 @@ export function buildCompanionRuntimeBootstrapScript(): string {
     return node;
   }
 
+  function svgEl(tag, attrs) {
+    const node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const k of Object.keys(attrs)) {
+        node.setAttribute(k, String(attrs[k]));
+      }
+    }
+    return node;
+  }
+
   function clearChildren(node) {
     while (node.firstChild) node.removeChild(node.firstChild);
   }
 
+  function childEls(node) {
+    return node && node.children ? Array.from(node.children) : [];
+  }
+
+  function lastEl(node) {
+    const kids = childEls(node);
+    return kids.length > 0 ? kids[kids.length - 1] : null;
+  }
+
+  function isVisible(node) {
+    if (!node) return false;
+    if (typeof node.getBoundingClientRect === "function") {
+      const r = node.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }
+    return true;
+  }
+
+  function createChevronSvg() {
+    const svg = svgEl("svg", { class: "mrm-chevron", width: "10", height: "10", viewBox: "0 0 12 12", fill: "none" });
+    const path = svgEl("path", {
+      d: "M3 4.5L6 7.5L9 4.5",
+      stroke: "currentColor",
+      "stroke-width": "1.35",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+    });
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function createQueueSvg() {
+    const svg = svgEl("svg", { width: "11", height: "11", viewBox: "0 0 14 14", fill: "none" });
+    const p1 = svgEl("path", {
+      d: "M2.5 7H11.5M11.5 7L7.75 3.25M11.5 7L7.75 10.75",
+      stroke: "currentColor",
+      "stroke-width": "1.3",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+    });
+    svg.appendChild(p1);
+    return svg;
+  }
+
   function ensureStyles() {
+    for (const oldId of LEGACY_STYLE_IDS) {
+      const oldNode = document.getElementById(oldId);
+      if (oldNode) oldNode.remove();
+    }
     let style = document.getElementById(STYLE_ID);
     if (!style) {
       style = document.createElement("style");
       style.id = STYLE_ID;
       document.head.appendChild(style);
     }
+    const darkSelector = "body.dark, body.theme-dark, body.dark-theme, html.dark, html[data-theme='dark']";
+    const lightVars = [
+      "--mrm-fg:#1d1d1f;",
+      "--mrm-fg-muted:#6e6e73;",
+      "--mrm-fg-subtle:rgba(29,29,31,0.56);",
+      "--mrm-chip-bg:rgba(0,0,0,0.036);",
+      "--mrm-chip-hover:rgba(0,0,0,0.072);",
+      "--mrm-chip-active:rgba(0,0,0,0.10);",
+      "--mrm-chip-border:rgba(0,0,0,0.08);",
+      "--mrm-hairline:rgba(0,0,0,0.08);",
+      "--mrm-pop-bg:rgba(252,252,254,0.94);",
+      "--mrm-pop-border:rgba(0,0,0,0.09);",
+      "--mrm-pop-highlight:rgba(255,255,255,0.85);",
+      "--mrm-pop-shadow:0 18px 46px rgba(0,0,0,0.14),0 2px 8px rgba(0,0,0,0.06);",
+      "--mrm-surface:rgba(0,0,0,0.042);",
+      "--mrm-track:rgba(0,0,0,0.065);",
+      "--mrm-seg-active:#ffffff;",
+      "--mrm-seg-active-fg:#1d1d1f;",
+      "--mrm-seg-shadow:0 1px 3px rgba(0,0,0,0.10),0 0 0 0.5px rgba(0,0,0,0.06);",
+      "--mrm-select-bg:rgba(255,255,255,0.92);",
+      "--mrm-badge-bg:rgba(0,0,0,0.085);",
+    ].join("");
+    const darkVars = [
+      "--mrm-fg:#f5f5f7;",
+      "--mrm-fg-muted:#8e8e93;",
+      "--mrm-fg-subtle:rgba(245,245,247,0.62);",
+      "--mrm-chip-bg:rgba(255,255,255,0.032);",
+      "--mrm-chip-hover:var(--secondary,rgba(255,255,255,0.085));",
+      "--mrm-chip-active:rgba(255,255,255,0.125);",
+      "--mrm-chip-border:rgba(255,255,255,0.085);",
+      "--mrm-hairline:rgba(255,255,255,0.09);",
+      "--mrm-pop-bg:rgba(22,22,26,0.92);",
+      "--mrm-pop-border:rgba(255,255,255,0.115);",
+      "--mrm-pop-highlight:rgba(255,255,255,0.085);",
+      "--mrm-pop-shadow:0 22px 54px rgba(0,0,0,0.56),0 2px 10px rgba(0,0,0,0.32);",
+      "--mrm-surface:rgba(255,255,255,0.045);",
+      "--mrm-track:rgba(255,255,255,0.08);",
+      "--mrm-seg-active:rgba(255,255,255,0.18);",
+      "--mrm-seg-active-fg:#ffffff;",
+      "--mrm-seg-shadow:inset 0 0.5px 0 rgba(255,255,255,0.28),0 1px 2px rgba(0,0,0,0.24);",
+      "--mrm-select-bg:rgba(36,36,41,0.96);",
+      "--mrm-badge-bg:rgba(255,255,255,0.12);",
+    ].join("");
+
     style.textContent = [
-      ":root{--mrm-bg:rgba(28,28,32,0.96);--mrm-float-bg:rgba(28,28,32,0.86);--mrm-fg:#f5f5f7;--mrm-muted:#98989d;--mrm-border:rgba(255,255,255,0.14);--mrm-divider:rgba(255,255,255,0.10);--mrm-surface:rgba(255,255,255,0.05);--mrm-select-bg:rgba(44,44,48,0.95);--mrm-track:rgba(255,255,255,0.10);--mrm-shadow:0 16px 40px rgba(0,0,0,0.42);}",
-      "@media (prefers-color-scheme: light){:root{--mrm-bg:rgba(250,250,252,0.96);--mrm-float-bg:rgba(248,248,250,0.92);--mrm-fg:#1d1d1f;--mrm-muted:#6e6e73;--mrm-border:rgba(0,0,0,0.10);--mrm-divider:rgba(0,0,0,0.08);--mrm-surface:rgba(0,0,0,0.045);--mrm-select-bg:rgba(255,255,255,0.96);--mrm-track:rgba(0,0,0,0.08);--mrm-shadow:0 16px 40px rgba(0,0,0,0.14);}}",
-      "#" + BAR_ID + "{display:inline-flex;align-items:center;gap:6px;font-family:-apple-system,BlinkMacSystemFont,SF Pro Text,sans-serif;font-size:12px;z-index:2147483640;}",
-      "#" + BAR_ID + ".mrm-floating{position:fixed;right:18px;bottom:18px;padding:4px 6px;border-radius:999px;background:var(--mrm-float-bg);color:var(--mrm-fg);backdrop-filter:blur(12px);border:1px solid var(--mrm-border);}",
-      ".mrm-chip{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 9px;border-radius:999px;border:1px solid rgba(128,128,140,0.28);background:rgba(128,128,140,0.12);color:inherit;font-size:11px;font-weight:500;cursor:pointer;line-height:1;transition:background .15s ease,border-color .15s ease;}",
-      ".mrm-chip:hover{background:rgba(128,128,140,0.22);border-color:rgba(128,128,140,0.45);}",
-      ".mrm-chip.mrm-active{border-color:rgba(10,132,255,0.55);background:rgba(10,132,255,0.14);}",
-      ".mrm-chip.mrm-warn{border-color:rgba(255,159,10,0.65);}",
-      ".mrm-pop{position:fixed;right:20px;bottom:56px;width:340px;max-height:460px;overflow-y:auto;padding:12px;border-radius:14px;background:var(--mrm-bg);color:var(--mrm-fg);border:1px solid var(--mrm-border);box-shadow:var(--mrm-shadow);backdrop-filter:blur(20px);z-index:2147483645;font-family:-apple-system,BlinkMacSystemFont,SF Pro Text,sans-serif;font-size:12px;display:none;}",
-      ".mrm-pop.is-open{display:block;}",
-      ".mrm-pop-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--mrm-divider);}",
-      ".mrm-pop-title{font-size:13px;font-weight:600;}",
-      ".mrm-close-btn{background:transparent;border:0;color:var(--mrm-muted);font-size:15px;cursor:pointer;padding:2px 6px;}",
-      ".mrm-section-lbl{font-size:10px;text-transform:uppercase;letter-spacing:0.04em;color:var(--mrm-muted);margin:8px 0 4px;}",
-      ".mrm-seg{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-bottom:8px;}",
-      ".mrm-seg-btn{padding:6px 4px;border-radius:8px;border:1px solid var(--mrm-border);background:var(--mrm-surface);color:var(--mrm-fg);font-size:11px;cursor:pointer;}",
-      ".mrm-seg-btn.is-active{background:#0a84ff;border-color:#0a84ff;color:#fff;font-weight:600;}",
-      ".mrm-select{width:100%;padding:6px 8px;border-radius:8px;border:1px solid var(--mrm-border);background:var(--mrm-select-bg);color:var(--mrm-fg);font-size:12px;margin-bottom:6px;}",
+      ":root{" + lightVars + "}",
+      darkSelector + "{" + darkVars + "}",
+      "@media (prefers-color-scheme: dark){body:not(.light):not(.theme-light):not(.light-theme){" + darkVars + "}}",
+      "@keyframes mrmPopIn{from{opacity:0;transform:translateY(5px) scale(0.985);}to{opacity:1;transform:translateY(0) scale(1);}}",
+      "#" + BAR_ID + "{display:inline-flex;align-items:center;gap:4px;margin-left:6px;padding-left:6px;border-left:1px solid var(--mrm-hairline);min-width:0;flex-shrink:1;overflow:hidden;height:28px;font-family:inherit;}",
+      ".mrm-chip{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 8px;border-radius:9999px;border:1px solid transparent;background:transparent;color:var(--secondary-foreground,var(--mrm-fg-subtle));font-size:11.5px;font-weight:450;letter-spacing:-0.01em;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer;line-height:1;flex-shrink:0;transition:background .14s ease,color .14s ease,border-color .14s ease;}",
+      ".mrm-chip:hover{background:var(--mrm-chip-hover);color:var(--foreground,var(--mrm-fg));border-color:var(--mrm-chip-border);}",
+      ".mrm-chip.is-open{background:var(--mrm-chip-active);color:var(--foreground,var(--mrm-fg));border-color:var(--mrm-chip-border);}",
+      ".mrm-chip.mrm-active{background:var(--mrm-chip-bg);color:var(--foreground,var(--mrm-fg));border-color:var(--mrm-chip-border);}",
+      ".mrm-chip.mrm-warn{color:#ff9f0a;}",
+      ".mrm-chip.mrm-crit{color:#ff453a;}",
+      ".mrm-chip-text{display:inline-block;max-width:118px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}",
+      ".mrm-chip-sub{color:var(--mrm-fg-muted);font-size:11px;font-weight:400;}",
+      ".mrm-dot{width:6px;height:6px;border-radius:9999px;background:var(--mrm-fg-muted);opacity:0.65;flex-shrink:0;transition:background .15s ease,opacity .15s ease;}",
+      ".mrm-dot.is-on{background:#30d158;opacity:1;}",
+      ".mrm-dot.is-warn{background:#ff9f0a;opacity:1;}",
+      ".mrm-chevron{opacity:0.62;transition:transform .16s cubic-bezier(0.22,1,0.36,1);flex-shrink:0;}",
+      ".mrm-chip.is-open .mrm-chevron{transform:rotate(180deg);opacity:0.92;}",
+      ".mrm-q-badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:15px;padding:0 4px;border-radius:9999px;background:var(--mrm-badge-bg);color:var(--foreground,var(--mrm-fg));font-size:10px;font-weight:500;line-height:1;font-variant-numeric:tabular-nums;}",
+      ".mrm-pop{position:fixed;left:24px;bottom:72px;width:324px;max-height:min(460px,calc(100vh - 96px));overflow-y:auto;padding:14px;border-radius:18px;background:var(--mrm-pop-bg);color:var(--mrm-fg);border:1px solid var(--mrm-pop-border);box-shadow:var(--mrm-pop-shadow),inset 0 1px 0 var(--mrm-pop-highlight);backdrop-filter:blur(28px) saturate(160%);-webkit-backdrop-filter:blur(28px) saturate(160%);z-index:2147483645;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text',system-ui,sans-serif;font-size:12px;display:none;}",
+      ".mrm-pop.is-open{display:block;animation:mrmPopIn .15s cubic-bezier(0.22,1,0.36,1);}",
+      ".mrm-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--mrm-hairline);}",
+      ".mrm-pop-head-left{display:flex;align-items:center;gap:7px;min-width:0;}",
+      ".mrm-pop-title{font-size:13px;font-weight:600;letter-spacing:-0.015em;}",
+      ".mrm-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:9999px;background:var(--mrm-surface);border:1px solid var(--mrm-hairline);color:var(--mrm-fg-muted);font-size:10.5px;font-weight:500;white-space:nowrap;}",
+      ".mrm-close-btn{width:22px;height:22px;border-radius:9999px;border:0;background:transparent;color:var(--mrm-fg-muted);font-size:14px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background .12s ease,color .12s ease;}",
+      ".mrm-close-btn:hover{background:var(--mrm-chip-hover);color:var(--mrm-fg);}",
+      ".mrm-section-lbl{font-size:10.5px;font-weight:500;color:var(--mrm-fg-muted);margin:10px 0 5px;}",
+      ".mrm-seg{display:grid;grid-template-columns:repeat(3,1fr);gap:3px;padding:3px;border-radius:10px;background:var(--mrm-track);border:1px solid var(--mrm-hairline);margin-bottom:10px;}",
+      ".mrm-seg-btn{height:26px;padding:0 6px;border-radius:7px;border:0;background:transparent;color:var(--mrm-fg-muted);font-size:11.5px;font-weight:500;cursor:pointer;transition:background .14s ease,color .14s ease,box-shadow .14s ease;}",
+      ".mrm-seg-btn:hover{color:var(--mrm-fg);}",
+      ".mrm-seg-btn.is-active{background:var(--mrm-seg-active);color:var(--mrm-seg-active-fg);box-shadow:var(--mrm-seg-shadow);font-weight:500;}",
+      ".mrm-select{width:100%;height:34px;padding:0 10px;border-radius:10px;border:1px solid var(--mrm-hairline);background:var(--mrm-select-bg);color:var(--mrm-fg);font-size:12px;outline:none;margin-bottom:8px;cursor:pointer;}",
+      ".mrm-select:focus{border-color:rgba(255,255,255,0.28);}",
+      ".mrm-hint-box{padding:9px 10px;border-radius:10px;background:var(--mrm-surface);border:1px solid var(--mrm-hairline);color:var(--mrm-fg-muted);font-size:11px;line-height:1.45;margin-bottom:8px;}",
+      ".mrm-foot-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:8px;margin-top:4px;border-top:1px solid var(--mrm-hairline);font-size:11px;color:var(--mrm-fg-muted);}",
+      ".mrm-foot-left{display:flex;align-items:center;gap:6px;min-width:0;}",
+      ".mrm-hero{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:7px;}",
+      ".mrm-hero-pct{font-size:16px;font-weight:600;letter-spacing:-0.02em;font-variant-numeric:tabular-nums;}",
+      ".mrm-hero-tok{font-size:11.5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--mrm-fg-muted);font-variant-numeric:tabular-nums;}",
+      ".mrm-segbar{display:flex;width:100%;height:6px;border-radius:999px;background:var(--mrm-track);overflow:hidden;gap:1px;margin-bottom:10px;}",
+      ".mrm-segbar-fill{height:100%;min-width:2px;transition:width .2s ease;}",
+      ".mrm-cat-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 0;font-size:11.5px;}",
+      ".mrm-cat-left{display:flex;align-items:center;gap:6px;min-width:0;color:var(--mrm-fg-subtle);}",
+      ".mrm-cat-dot{width:6px;height:6px;border-radius:9999px;flex-shrink:0;}",
+      ".mrm-cat-right{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--mrm-fg);font-variant-numeric:tabular-nums;}",
+      ".mrm-tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:10px 0 4px;}",
+      ".mrm-tile{padding:7px 8px;border-radius:10px;background:var(--mrm-surface);border:1px solid var(--mrm-hairline);display:flex;flex-direction:column;gap:2px;}",
+      ".mrm-tile.is-warn{border-color:rgba(255,159,10,0.42);background:rgba(255,159,10,0.08);}",
+      ".mrm-tile-k{font-size:10px;color:var(--mrm-fg-muted);}",
+      ".mrm-tile-v{font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;}",
+      ".mrm-spark{width:100%;height:28px;margin-top:6px;display:block;}",
       ".mrm-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 0;font-size:11px;}",
-      ".mrm-muted{color:var(--mrm-muted);}",
-      ".mrm-stat-bar{height:5px;border-radius:999px;background:var(--mrm-track);overflow:hidden;margin:3px 0 6px;}",
-      ".mrm-stat-fill{height:100%;background:#0a84ff;border-radius:999px;}",
-      "#" + TOAST_ID + "{position:fixed;right:20px;bottom:60px;padding:8px 12px;border-radius:10px;background:var(--mrm-bg);color:var(--mrm-fg);border:1px solid var(--mrm-border);box-shadow:var(--mrm-shadow);font-size:12px;z-index:2147483647;display:none;}",
+      ".mrm-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;}",
+      ".mrm-muted{color:var(--mrm-fg-muted);}",
+      "#" + TOAST_ID + "{position:fixed;left:50%;bottom:88px;transform:translateX(-50%);padding:7px 14px;border-radius:9999px;background:var(--mrm-pop-bg);color:var(--mrm-fg);border:1px solid var(--mrm-pop-border);box-shadow:var(--mrm-pop-shadow);backdrop-filter:blur(24px) saturate(160%);-webkit-backdrop-filter:blur(24px) saturate(160%);font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text',system-ui,sans-serif;font-size:11.5px;font-weight:500;white-space:nowrap;z-index:2147483647;display:none;}",
       "html.mrm-compact-mode .prose p{margin-top:0.35em;margin-bottom:0.35em;}",
       "html.mrm-compact-mode .prose pre{margin-top:0.4em;margin-bottom:0.4em;}"
     ].join("\\n");
@@ -405,11 +549,23 @@ export function buildCompanionRuntimeBootstrapScript(): string {
       document.body.appendChild(toast);
     }
     toast.textContent = msg;
+    const anchor = findComposerAnchor();
+    const refEl = anchor?.card || anchor?.container || document.getElementById(BAR_ID);
+    if (refEl && typeof refEl.getBoundingClientRect === "function") {
+      const r = refEl.getBoundingClientRect();
+      if (r && r.width > 0) {
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 800;
+        const cx = Math.max(120, Math.min(vw - 120, Math.round(r.left + r.width / 2)));
+        toast.style.left = cx + "px";
+        toast.style.bottom = Math.max(24, Math.round(vh - r.top + 12)) + "px";
+      }
+    }
     toast.style.display = "block";
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       toast.style.display = "none";
-    }, 2800);
+    }, 2600);
   }
 
   async function postCompanionApi(pathSuffix, payload) {
@@ -427,19 +583,66 @@ export function buildCompanionRuntimeBootstrapScript(): string {
     return await resp.json();
   }
 
-  function findComposerToolbar() {
-    const selectors = [
+  function findModelDirectChild(container, modelBtn) {
+    let slot = modelBtn;
+    while (slot && slot.parentElement && slot.parentElement !== container) {
+      slot = slot.parentElement;
+    }
+    return slot && slot.parentElement === container ? slot : null;
+  }
+
+  function findComposerAnchor() {
+    if (typeof document.querySelectorAll !== "function") return null;
+
+    // Priority 1: Native Antigravity 2.0 composer footer left flex row (present during both idle and generating)
+    const footers = Array.from(document.querySelectorAll(".agy-composer-footer"));
+    const footer = footers.find((f) => isVisible(f)) || footers[0];
+    if (footer) {
+      const kids = childEls(footer);
+      const leftGroup = kids[0];
+      if (leftGroup) {
+        const modelBtn = typeof leftGroup.querySelector === "function"
+          ? leftGroup.querySelector("button[aria-label^='Select model'], button[aria-label*='选择模型'], button[aria-label*='模型']")
+          : null;
+        const modelSlot = findModelDirectChild(leftGroup, modelBtn);
+        return {
+          container: leftGroup,
+          afterNode: modelSlot || lastEl(leftGroup),
+          card: typeof footer.closest === "function" ? footer.closest(".surface-composer-card") || footer : footer,
+        };
+      }
+    }
+
+    // Priority 2: Resilient model-selector anchor if footer class is renamed
+    const modelButtons = Array.from(
+      document.querySelectorAll("button[aria-label^='Select model'], button[aria-label*='选择模型']")
+    );
+    const modelBtn = modelButtons.find((b) => isVisible(b)) || modelButtons[0];
+    if (modelBtn) {
+      let cur = modelBtn.parentElement;
+      for (let i = 0; i < 4 && cur && cur !== document.body; i++) {
+        if (childEls(cur).length >= 2) {
+          const slot = findModelDirectChild(cur, modelBtn);
+          return { container: cur, afterNode: slot || lastEl(cur), card: cur.parentElement || cur };
+        }
+        cur = cur.parentElement;
+      }
+    }
+
+    // Priority 3: Legacy/test minimal composer fallback (never document.body)
+    const legacySels = [
       "form button[type='submit']",
       "[data-testid='composer-send-button']",
       "button[aria-label*='Send']",
       "button[aria-label*='发送']",
     ];
-    for (const sel of selectors) {
-      const btn = document.querySelector(sel);
-      if (btn && btn.parentElement) {
-        return btn.parentElement;
+    for (const sel of legacySels) {
+      const btn = typeof document.querySelector === "function" ? document.querySelector(sel) : null;
+      if (btn && btn.parentElement && btn.parentElement !== document.body) {
+        return { container: btn.parentElement, afterNode: null, card: btn.parentElement };
       }
     }
+
     return null;
   }
 
@@ -450,13 +653,52 @@ export function buildCompanionRuntimeBootstrapScript(): string {
     return String(num);
   }
 
-  function resolveExtChipLabel(state) {
+  function resolveExtChipInfo(state) {
     const r = state?.externalModels?.routing;
-    if (!r || r.mode === "off") return "Subagent: Native";
+    if (!r || r.mode === "off") return { active: false, label: "外脑" };
     if (r.mode === "single") {
-      return r.singleModel?.modelId ? "Subagent: " + r.singleModel.modelId : "Subagent: Single";
+      return {
+        active: true,
+        label: r.singleModel?.modelId ? "单模 · " + r.singleModel.modelId : "单模型",
+      };
     }
-    return r.executorModel?.modelId ? "Exec: " + r.executorModel.modelId : "Orchestrator";
+    return {
+      active: true,
+      label: r.executorModel?.modelId ? "双脑 · " + r.executorModel.modelId : "双脑协同",
+    };
+  }
+
+  function resolveModeTitle(mode) {
+    if (mode === "single") return "单模型";
+    if (mode === "orchestrator") return "双脑协同";
+    return "纯原生";
+  }
+
+  function positionPopover(pop, anchorBtn) {
+    if (!pop || !anchorBtn || typeof anchorBtn.getBoundingClientRect !== "function") return;
+    const r = anchorBtn.getBoundingClientRect();
+    if (!r || (r.width === 0 && r.height === 0)) return;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const popW = pop.offsetWidth || 324;
+    const left = Math.max(12, Math.min(vw - popW - 12, Math.round(r.left)));
+    const bottom = Math.max(16, Math.round(vh - r.top + 10));
+    pop.style.left = left + "px";
+    pop.style.right = "auto";
+    pop.style.bottom = bottom + "px";
+  }
+
+  function closeAllPopovers() {
+    extPopOpen = false;
+    ctxPopOpen = false;
+    const ep = document.getElementById(EXT_POP_ID);
+    const cp = document.getElementById(CTX_POP_ID);
+    if (ep) ep.classList.remove("is-open");
+    if (cp) cp.classList.remove("is-open");
+    const eb = document.getElementById(EXT_BTN_ID);
+    const cb = document.getElementById(CTX_BTN_ID);
+    if (eb) eb.classList.remove("is-open");
+    if (cb) cb.classList.remove("is-open");
   }
 
   function updateQuotaChipVisual(btn, state) {
@@ -464,60 +706,40 @@ export function buildCompanionRuntimeBootstrapScript(): string {
     const live = state?.liveSession;
     const pct = Math.max(0, Math.min(100, Math.round(live?.context?.pct || 0)));
     const tps = Number(live?.latestTurn?.tps || 0);
-    const cacheDrop = Boolean(live?.recentTurns?.[live.recentTurns.length - 1]?.cacheDrop);
+    const recent = Array.isArray(live?.recentTurns) ? live.recentTurns : [];
+    const cacheDrop = Boolean(recent.length > 0 && recent[recent.length - 1]?.cacheDrop);
+    const strokeColor = pct >= 90 ? "#ff453a" : (pct >= 75 || cacheDrop ? "#ff9f0a" : (live ? "#30d158" : "currentColor"));
 
-    const svg = document.createElementNS(SVG_NS, "svg");
-    svg.setAttribute("width", "14");
-    svg.setAttribute("height", "14");
-    svg.setAttribute("viewBox", "0 0 18 18");
+    const svg = svgEl("svg", { width: "13", height: "13", viewBox: "0 0 18 18" });
     const r = 6.5;
     const c = 2 * Math.PI * r;
-
-    const bg = document.createElementNS(SVG_NS, "circle");
-    bg.setAttribute("cx", "9");
-    bg.setAttribute("cy", "9");
-    bg.setAttribute("r", String(r));
-    bg.setAttribute("fill", "none");
-    bg.setAttribute("stroke", "currentColor");
-    bg.setAttribute("stroke-opacity", "0.22");
-    bg.setAttribute("stroke-width", "2.2");
-
-    const fg = document.createElementNS(SVG_NS, "circle");
-    fg.setAttribute("cx", "9");
-    fg.setAttribute("cy", "9");
-    fg.setAttribute("r", String(r));
-    fg.setAttribute("fill", "none");
-    fg.setAttribute("stroke", pct >= 85 ? "#ff9f0a" : "#0a84ff");
-    fg.setAttribute("stroke-width", "2.2");
-    fg.setAttribute("stroke-linecap", "round");
-    fg.setAttribute("stroke-dasharray", c.toFixed(2));
-    fg.setAttribute("stroke-dashoffset", (c * (1 - pct / 100)).toFixed(2));
-    fg.setAttribute("transform", "rotate(-90 9 9)");
-
-    svg.appendChild(bg);
-    svg.appendChild(fg);
+    svg.appendChild(svgEl("circle", {
+      cx: "9", cy: "9", r: String(r), fill: "none",
+      stroke: "currentColor", "stroke-opacity": "0.18", "stroke-width": "1.9",
+    }));
+    svg.appendChild(svgEl("circle", {
+      cx: "9", cy: "9", r: String(r), fill: "none",
+      stroke: strokeColor, "stroke-width": "1.9", "stroke-linecap": "round",
+      "stroke-dasharray": c.toFixed(2),
+      "stroke-dashoffset": (c * (1 - pct / 100)).toFixed(2),
+      transform: "rotate(-90 9 9)",
+    }));
     btn.appendChild(svg);
 
-    const labelText = live
-      ? pct + "%" + (tps > 0 ? " · " + Math.round(tps) + "/s" : "")
-      : String(state?.telemetry?.window5h?.turns || 0) + "轮";
-    btn.appendChild(el("span", "", labelText));
-    btn.classList.toggle("mrm-warn", pct >= 85 || cacheDrop);
+    const primaryText = live
+      ? pct + "%"
+      : String(state?.telemetry?.window5h?.turns || 0) + " 轮";
+    btn.appendChild(el("span", "", primaryText));
+    if (live && tps > 0) {
+      btn.appendChild(el("span", "mrm-chip-sub", "· " + Math.round(tps) + "/s"));
+    }
+    btn.classList.toggle("mrm-crit", pct >= 90);
+    btn.classList.toggle("mrm-warn", pct < 90 && (pct >= 75 || cacheDrop));
+    btn.classList.toggle("is-open", ctxPopOpen);
   }
 
   function renderExtPopoverContents(pop, state) {
     clearChildren(pop);
-    const head = el("div", "mrm-pop-head");
-    head.appendChild(el("span", "mrm-pop-title", "外脑子代理路由"));
-    const closeBtn = el("button", "mrm-close-btn", "×");
-    closeBtn.type = "button";
-    closeBtn.addEventListener("click", () => {
-      extPopOpen = false;
-      pop.classList.remove("is-open");
-    });
-    head.appendChild(closeBtn);
-    pop.appendChild(head);
-
     const r = state.externalModels?.routing || {
       mode: "off",
       singleModel: { providerId: "", modelId: "" },
@@ -528,10 +750,24 @@ export function buildCompanionRuntimeBootstrapScript(): string {
       ? state.externalModels.availableModels
       : [];
 
+    const head = el("div", "mrm-pop-head");
+    const headLeft = el("div", "mrm-pop-head-left");
+    headLeft.appendChild(el("span", "mrm-pop-title", "外脑子代理"));
+    headLeft.appendChild(el("span", "mrm-pill", resolveModeTitle(r.mode)));
+    head.appendChild(headLeft);
+
+    const closeBtn = el("button", "mrm-close-btn", "×");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => {
+      closeAllPopovers();
+    });
+    head.appendChild(closeBtn);
+    pop.appendChild(head);
+
     pop.appendChild(el("div", "mrm-section-lbl", "调度模式"));
     const seg = el("div", "mrm-seg");
     const modes = [
-      { key: "off", label: "Native 关" },
+      { key: "off", label: "纯原生" },
       { key: "single", label: "单模型" },
       { key: "orchestrator", label: "双脑协同" },
     ];
@@ -556,8 +792,18 @@ export function buildCompanionRuntimeBootstrapScript(): string {
 
     const buildModelSelect = (title, currentRef, fieldKey) => {
       pop.appendChild(el("div", "mrm-section-lbl", title));
+      if (models.length === 0) {
+        pop.appendChild(
+          el(
+            "div",
+            "mrm-hint-box",
+            "暂无可用外部模型 · 请在 Mac Remote MCP 桌面端启动 Magpie 或添加 API 供应商"
+          )
+        );
+        return;
+      }
       const sel = el("select", "mrm-select");
-      const noneOpt = el("option", "", "— 未选择 —");
+      const noneOpt = el("option", "", "— 请选择外部模型 —");
       noneOpt.value = "";
       sel.appendChild(noneOpt);
       const curVal = currentRef?.providerId && currentRef?.modelId
@@ -586,7 +832,7 @@ export function buildCompanionRuntimeBootstrapScript(): string {
           if (out?.externalModels) {
             currentState.externalModels = out.externalModels;
             syncControls(currentState);
-            showToast("已更新子代理目标");
+            showToast("已更新子代理目标模型");
           }
         } catch (err) {
           showToast("保存模型失败: " + (err?.message || err));
@@ -598,82 +844,159 @@ export function buildCompanionRuntimeBootstrapScript(): string {
     if (r.mode === "single") {
       buildModelSelect("默认外部子代理模型", r.singleModel, "singleModel");
     } else if (r.mode === "orchestrator") {
-      buildModelSelect("执行模型 (Executor)", r.executorModel, "executorModel");
+      buildModelSelect("Executor 执行子代理", r.executorModel, "executorModel");
     }
 
-    const statusLine = el(
-      "div",
-      "mrm-row mrm-muted",
-      state.pluginInstalled
-        ? "Companion MCP: 已就绪 (" + models.length + " 个可选模型)"
-        : "Companion MCP 未安装，请在控制面板点击一键安装"
+    const foot = el("div", "mrm-foot-row");
+    const footLeft = el("div", "mrm-foot-left");
+    const footDot = el("span", "mrm-dot " + (state.pluginInstalled ? "is-on" : "is-warn"), "");
+    footLeft.appendChild(footDot);
+    footLeft.appendChild(
+      el("span", "", state.pluginInstalled ? "Companion MCP 已就绪" : "Companion MCP 未安装")
     );
-    pop.appendChild(statusLine);
+    foot.appendChild(footLeft);
+    foot.appendChild(el("span", "mrm-mono", String(models.length) + " 模型"));
+    pop.appendChild(foot);
+  }
+
+  function renderSparklineSvg(values) {
+    const nums = values.map((v) => Number(v) || 0).filter((v) => v >= 0);
+    if (nums.length < 2) return null;
+    const w = 294;
+    const h = 28;
+    const maxV = Math.max(1, ...nums);
+    const minV = Math.min(...nums);
+    const span = Math.max(1, maxV - minV);
+    const pts = nums.map((v, i) => {
+      const x = (i / (nums.length - 1)) * (w - 4) + 2;
+      const y = h - 4 - ((v - minV) / span) * (h - 8);
+      return x.toFixed(1) + "," + y.toFixed(1);
+    });
+    const svg = svgEl("svg", { class: "mrm-spark", viewBox: "0 0 " + w + " " + h, fill: "none" });
+    svg.appendChild(svgEl("polyline", {
+      points: pts.join(" "),
+      stroke: "#30d158",
+      "stroke-width": "1.6",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "stroke-opacity": "0.85",
+    }));
+    const lastPt = pts[pts.length - 1].split(",");
+    svg.appendChild(svgEl("circle", {
+      cx: lastPt[0], cy: lastPt[1], r: "2.4", fill: "#30d158",
+    }));
+    return svg;
   }
 
   function renderCtxPopoverContents(pop, state) {
     clearChildren(pop);
+    const live = state.liveSession;
+
     const head = el("div", "mrm-pop-head");
-    head.appendChild(el("span", "mrm-pop-title", "实时上下文与遥测"));
+    const headLeft = el("div", "mrm-pop-head-left");
+    headLeft.appendChild(el("span", "mrm-pop-title", "上下文与性能"));
+    if (live?.totals?.compactions > 0) {
+      headLeft.appendChild(el("span", "mrm-pill", "已压缩 " + String(live.totals.compactions) + " 次"));
+    }
+    head.appendChild(headLeft);
+
     const closeBtn = el("button", "mrm-close-btn", "×");
     closeBtn.type = "button";
     closeBtn.addEventListener("click", () => {
-      ctxPopOpen = false;
-      pop.classList.remove("is-open");
+      closeAllPopovers();
     });
     head.appendChild(closeBtn);
     pop.appendChild(head);
 
-    const live = state.liveSession;
     if (live) {
-      const topRow = el("div", "mrm-row");
-      topRow.appendChild(el("span", "", live.modelName || "Active Session"));
-      topRow.appendChild(
+      const pctNum = Math.max(0, Math.min(100, Number(live.context.pct) || 0));
+      const hero = el("div", "mrm-hero");
+      hero.appendChild(el("span", "mrm-hero-pct", "已使用 " + pctNum.toFixed(1) + "%"));
+      hero.appendChild(
         el(
           "span",
-          "",
-          formatCompactTokens(live.context.usedTokens) +
-            " / " +
-            formatCompactTokens(live.context.maxTokens) +
-            " (" +
-            Math.round(live.context.pct) +
-            "%)"
+          "mrm-hero-tok",
+          formatCompactTokens(live.context.usedTokens) + " / " + formatCompactTokens(live.context.maxTokens)
         )
       );
-      pop.appendChild(topRow);
+      pop.appendChild(hero);
 
-      const bar = el("div", "mrm-stat-bar");
-      const fill = el("div", "mrm-stat-fill");
-      fill.style.width = Math.max(0, Math.min(100, live.context.pct)) + "%";
-      bar.appendChild(fill);
-      pop.appendChild(bar);
+      const segbar = el("div", "mrm-segbar");
+      const cats = Array.isArray(live.context.categories) ? live.context.categories : [];
+      const maxTok = Math.max(1, Number(live.context.maxTokens) || 1);
+      if (cats.length > 0) {
+        cats.slice(0, 5).forEach((cat, idx) => {
+          const wPct = Math.max(0.8, ((Number(cat.tokens) || 0) / maxTok) * 100);
+          const fill = el("div", "mrm-segbar-fill");
+          fill.style.width = wPct.toFixed(2) + "%";
+          fill.style.background = CAT_COLORS[idx % CAT_COLORS.length];
+          segbar.appendChild(fill);
+        });
+      } else {
+        const fill = el("div", "mrm-segbar-fill");
+        fill.style.width = Math.max(1, pctNum).toFixed(1) + "%";
+        fill.style.background = pctNum >= 90 ? "#ff453a" : (pctNum >= 75 ? "#ff9f0a" : "#30d158");
+        segbar.appendChild(fill);
+      }
+      pop.appendChild(segbar);
 
-      const perf = el("div", "mrm-row mrm-muted");
-      perf.appendChild(el("span", "", "TTFT: " + Math.round(live.latestTurn.ttftMs) + "ms"));
-      perf.appendChild(el("span", "", "速度: " + Math.round(live.latestTurn.tps) + " tok/s"));
-      perf.appendChild(el("span", "", "缓存命中: " + Math.round(live.latestTurn.cacheHitPct) + "%"));
-      pop.appendChild(perf);
-
-      if (Array.isArray(live.context.categories) && live.context.categories.length > 0) {
-        pop.appendChild(el("div", "mrm-section-lbl", "上下文分类占比"));
-        for (const cat of live.context.categories.slice(0, 5)) {
-          const row = el("div", "mrm-row");
-          row.appendChild(el("span", "mrm-muted", cat.label));
-          row.appendChild(el("span", "", formatCompactTokens(cat.tokens)));
+      if (cats.length > 0) {
+        cats.slice(0, 5).forEach((cat, idx) => {
+          const row = el("div", "mrm-cat-row");
+          const left = el("div", "mrm-cat-left");
+          const dot = el("span", "mrm-cat-dot");
+          dot.style.background = CAT_COLORS[idx % CAT_COLORS.length];
+          left.appendChild(dot);
+          left.appendChild(el("span", "", cat.label));
+          row.appendChild(left);
+          const share = (((Number(cat.tokens) || 0) / maxTok) * 100).toFixed(1) + "%";
+          row.appendChild(el("span", "mrm-cat-right", formatCompactTokens(cat.tokens) + " · " + share));
           pop.appendChild(row);
+        });
+      }
+
+      const tiles = el("div", "mrm-tiles");
+      const addTile = (k, v, warn) => {
+        const t = el("div", "mrm-tile" + (warn ? " is-warn" : ""));
+        t.appendChild(el("span", "mrm-tile-k", k));
+        t.appendChild(el("span", "mrm-tile-v", v));
+        tiles.appendChild(t);
+      };
+      addTile("TTFT", Math.round(live.latestTurn.ttftMs) + " ms", false);
+      addTile("生成速度", Math.round(live.latestTurn.tps) + " tok/s", false);
+      addTile("缓存命中", Math.round(live.latestTurn.cacheHitPct) + "%", Boolean(live.totals?.cacheDropCount > 0));
+      pop.appendChild(tiles);
+
+      if (Array.isArray(live.speedHistory) && live.speedHistory.length >= 2) {
+        const spark = renderSparklineSvg(live.speedHistory.slice(-16));
+        if (spark) pop.appendChild(spark);
+      }
+
+      if (Array.isArray(live.perModel) && live.perModel.length > 0) {
+        pop.appendChild(el("div", "mrm-section-lbl", "模型明细"));
+        for (const m of live.perModel.slice(0, 3)) {
+          const mRow = el("div", "mrm-row");
+          mRow.appendChild(el("span", "mrm-muted", m.modelName));
+          mRow.appendChild(
+            el(
+              "span",
+              "mrm-mono",
+              String(m.requests) + "次 · " + Math.round(m.avgTps) + "t/s · " + Math.round(m.cacheHitPct) + "%"
+            )
+          );
+          pop.appendChild(mRow);
         }
       }
     } else {
-      pop.appendChild(el("div", "mrm-muted", "暂无活跃 SQLite 会话遥测数据"));
+      pop.appendChild(el("div", "mrm-hint-box", "当前会话暂无活跃 SQLite 遥测记录"));
     }
 
     const w5 = state.telemetry?.window5h;
     if (w5) {
-      pop.appendChild(el("div", "mrm-section-lbl", "5 小时窗口汇总"));
-      const wRow = el("div", "mrm-row mrm-muted");
-      wRow.appendChild(el("span", "", w5.turns + " 轮 / " + w5.toolCalls + " 工具调用"));
-      wRow.appendChild(el("span", "", formatCompactTokens(w5.estimatedTokens) + " tok"));
-      pop.appendChild(wRow);
+      const foot = el("div", "mrm-foot-row");
+      foot.appendChild(el("span", "", "近 5 小时: " + w5.turns + " 轮 · " + w5.toolCalls + " 工具"));
+      foot.appendChild(el("span", "mrm-mono", "~" + formatCompactTokens(w5.estimatedTokens) + " tok"));
+      pop.appendChild(foot);
     }
   }
 
@@ -687,27 +1010,111 @@ export function buildCompanionRuntimeBootstrapScript(): string {
     return pop;
   }
 
+  function ensureGlobalListeners() {
+    if (!docPointerListener && typeof document.addEventListener === "function") {
+      docPointerListener = (ev) => {
+        if (!extPopOpen && !ctxPopOpen) return;
+        const t = ev && ev.target;
+        const bar = document.getElementById(BAR_ID);
+        const ep = document.getElementById(EXT_POP_ID);
+        const cp = document.getElementById(CTX_POP_ID);
+        if ((bar && bar.contains && bar.contains(t)) ||
+            (ep && ep.contains && ep.contains(t)) ||
+            (cp && cp.contains && cp.contains(t))) {
+          return;
+        }
+        closeAllPopovers();
+      };
+      document.addEventListener("pointerdown", docPointerListener, true);
+    }
+    if (!docKeyListener && typeof document.addEventListener === "function") {
+      docKeyListener = (ev) => {
+        if (ev && ev.key === "Escape" && (extPopOpen || ctxPopOpen)) {
+          closeAllPopovers();
+        }
+      };
+      document.addEventListener("keydown", docKeyListener, true);
+    }
+    if (!winResizeListener && typeof window.addEventListener === "function") {
+      winResizeListener = () => {
+        if (extPopOpen) {
+          positionPopover(document.getElementById(EXT_POP_ID), document.getElementById(EXT_BTN_ID));
+        }
+        if (ctxPopOpen) {
+          positionPopover(document.getElementById(CTX_POP_ID), document.getElementById(CTX_BTN_ID));
+        }
+      };
+      window.addEventListener("resize", winResizeListener);
+    }
+  }
+
   function ensureBarAttached() {
+    const anchor = findComposerAnchor();
     let bar = document.getElementById(BAR_ID);
+    if (!anchor) {
+      if (bar) bar.remove();
+      closeAllPopovers();
+      return null;
+    }
     if (!bar) {
       bar = el("div", "");
       bar.id = BAR_ID;
     }
-    const toolbar = findComposerToolbar();
-    if (toolbar) {
-      if (bar.parentElement !== toolbar) {
-        bar.classList.remove("mrm-floating");
-        toolbar.insertBefore(bar, toolbar.firstChild);
-      }
-    } else if (bar.parentElement !== document.body) {
-      bar.classList.add("mrm-floating");
-      document.body.appendChild(bar);
+    bar.classList.remove("mrm-floating");
+    const kids = childEls(anchor.container);
+    const barIdx = kids.indexOf(bar);
+    const afterIdx = anchor.afterNode ? kids.indexOf(anchor.afterNode) : -1;
+    const alreadyPlaced = bar.parentElement === anchor.container && (afterIdx >= 0 ? barIdx === afterIdx + 1 : true);
+    if (!alreadyPlaced) {
+      const refNode = afterIdx >= 0 ? (kids[afterIdx + 1] || null) : null;
+      anchor.container.insertBefore(bar, refNode);
     }
     return bar;
   }
 
+  function updateExtButtonVisual(btn, state) {
+    let dot = btn.querySelector ? btn.querySelector(".mrm-dot") : null;
+    let labelSpan = btn.querySelector ? btn.querySelector(".mrm-chip-text") : null;
+    let chev = btn.querySelector ? btn.querySelector(".mrm-chevron") : null;
+    if (!dot || !labelSpan || !chev) {
+      clearChildren(btn);
+      dot = el("span", "mrm-dot", "");
+      labelSpan = el("span", "mrm-chip-text", "");
+      chev = createChevronSvg();
+      btn.appendChild(dot);
+      btn.appendChild(labelSpan);
+      btn.appendChild(chev);
+    }
+    const info = resolveExtChipInfo(state);
+    dot.className = "mrm-dot" + (info.active ? " is-on" : "");
+    labelSpan.textContent = info.label;
+    btn.title = info.active ? "外脑子代理已启用: " + info.label : "外脑子代理（当前纯原生）";
+    btn.classList.toggle("mrm-active", info.active);
+    btn.classList.toggle("is-open", extPopOpen);
+  }
+
+  function updateQueueButtonVisual(btn, state) {
+    let labelSpan = btn.querySelector ? btn.querySelector(".mrm-q-label") : null;
+    let badge = btn.querySelector ? btn.querySelector(".mrm-q-badge") : null;
+    if (!labelSpan) {
+      clearChildren(btn);
+      btn.appendChild(createQueueSvg());
+      labelSpan = el("span", "mrm-q-label", "队列");
+      btn.appendChild(labelSpan);
+      badge = el("span", "mrm-q-badge", "");
+      btn.appendChild(badge);
+    }
+    const count = Number(state.pendingQueueCount || 0);
+    if (badge) {
+      badge.textContent = count > 0 ? String(count) : "";
+      badge.style.display = count > 0 ? "inline-flex" : "none";
+    }
+    btn.title = count > 0 ? "向 Gemini Web 快捷派单（" + count + " 个待处理）" : "向 Gemini Web 快捷派单";
+  }
+
   function syncControls(state) {
     ensureStyles();
+    ensureGlobalListeners();
     const enabled = new Set(state.enabledIds || []);
 
     const compactEnabled = enabled.has("ag-i18n-compact");
@@ -718,79 +1125,38 @@ export function buildCompanionRuntimeBootstrapScript(): string {
     }
 
     const showBar =
-      enabled.has("ag-external-models") ||
       enabled.has("ag-quota-ring") ||
+      enabled.has("ag-external-models") ||
       enabled.has("ag-sidebar-dispatch");
 
-    const existingBar = document.getElementById(BAR_ID);
     if (!showBar) {
+      const existingBar = document.getElementById(BAR_ID);
       if (existingBar) existingBar.remove();
-      const ep = document.getElementById(EXT_POP_ID);
-      const cp = document.getElementById(CTX_POP_ID);
-      if (ep) ep.classList.remove("is-open");
-      if (cp) cp.classList.remove("is-open");
-      extPopOpen = false;
-      ctxPopOpen = false;
+      closeAllPopovers();
       return;
     }
 
     const bar = ensureBarAttached();
+    if (!bar) return;
 
-    // 1. External Subagent Model Chip
-    let extBtn = document.getElementById(EXT_BTN_ID);
-    if (enabled.has("ag-external-models")) {
-      if (!extBtn) {
-        extBtn = el("button", "mrm-chip", "");
-        extBtn.id = EXT_BTN_ID;
-        extBtn.type = "button";
-        extBtn.addEventListener("click", () => {
-          const pop = ensurePopover(EXT_POP_ID);
-          const ctxPop = document.getElementById(CTX_POP_ID);
-          if (ctxPop) {
-            ctxPop.classList.remove("is-open");
-            ctxPopOpen = false;
-          }
-          extPopOpen = !extPopOpen;
-          if (extPopOpen && currentState) {
-            renderExtPopoverContents(pop, currentState);
-            pop.classList.add("is-open");
-          } else {
-            pop.classList.remove("is-open");
-          }
-        });
-        bar.appendChild(extBtn);
-      }
-      extBtn.textContent = resolveExtChipLabel(state);
-      const mode = state.externalModels?.routing?.mode || "off";
-      extBtn.classList.toggle("mrm-active", mode !== "off");
-      if (!extPopOpen) {
-        const pop = document.getElementById(EXT_POP_ID);
-        if (pop) pop.classList.remove("is-open");
-      }
-    } else if (extBtn) {
-      extBtn.remove();
-    }
-
-    // 2. Context & Quota Ring Chip
+    // 1. Context & Speed Ring Chip
     let ctxBtn = document.getElementById(CTX_BTN_ID);
     if (enabled.has("ag-quota-ring")) {
       if (!ctxBtn) {
         ctxBtn = el("button", "mrm-chip", "");
         ctxBtn.id = CTX_BTN_ID;
         ctxBtn.type = "button";
-        ctxBtn.addEventListener("click", () => {
+        ctxBtn.addEventListener("click", (ev) => {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          const nextOpen = !ctxPopOpen;
+          closeAllPopovers();
+          ctxPopOpen = nextOpen;
+          ctxBtn.classList.toggle("is-open", ctxPopOpen);
           const pop = ensurePopover(CTX_POP_ID);
-          const extPop = document.getElementById(EXT_POP_ID);
-          if (extPop) {
-            extPop.classList.remove("is-open");
-            extPopOpen = false;
-          }
-          ctxPopOpen = !ctxPopOpen;
           if (ctxPopOpen && currentState) {
             renderCtxPopoverContents(pop, currentState);
             pop.classList.add("is-open");
-          } else {
-            pop.classList.remove("is-open");
+            positionPopover(pop, ctxBtn);
           }
         });
         bar.appendChild(ctxBtn);
@@ -798,10 +1164,44 @@ export function buildCompanionRuntimeBootstrapScript(): string {
       updateQuotaChipVisual(ctxBtn, state);
       if (ctxPopOpen) {
         const pop = document.getElementById(CTX_POP_ID);
-        if (pop) renderCtxPopoverContents(pop, state);
+        if (pop) {
+          renderCtxPopoverContents(pop, state);
+          positionPopover(pop, ctxBtn);
+        }
       }
     } else if (ctxBtn) {
       ctxBtn.remove();
+    }
+
+    // 2. External Subagent Chip
+    let extBtn = document.getElementById(EXT_BTN_ID);
+    if (enabled.has("ag-external-models")) {
+      if (!extBtn) {
+        extBtn = el("button", "mrm-chip", "");
+        extBtn.id = EXT_BTN_ID;
+        extBtn.type = "button";
+        extBtn.addEventListener("click", (ev) => {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          const nextOpen = !extPopOpen;
+          closeAllPopovers();
+          extPopOpen = nextOpen;
+          extBtn.classList.toggle("is-open", extPopOpen);
+          const pop = ensurePopover(EXT_POP_ID);
+          if (extPopOpen && currentState) {
+            renderExtPopoverContents(pop, currentState);
+            pop.classList.add("is-open");
+            positionPopover(pop, extBtn);
+          }
+        });
+        bar.appendChild(extBtn);
+      }
+      updateExtButtonVisual(extBtn, state);
+      if (extPopOpen) {
+        const pop = document.getElementById(EXT_POP_ID);
+        if (pop) positionPopover(pop, extBtn);
+      }
+    } else if (extBtn) {
+      extBtn.remove();
     }
 
     // 3. Gemini Web Quick-Claim Chip
@@ -821,14 +1221,24 @@ export function buildCompanionRuntimeBootstrapScript(): string {
         });
         bar.appendChild(qBtn);
       }
-      qBtn.textContent = "队列: " + String(state.pendingQueueCount || 0);
+      updateQueueButtonVisual(qBtn, state);
     } else if (qBtn) {
       qBtn.remove();
+    }
+
+    // Keep exact Apple hierarchy order regardless of toggle sequence: ctx -> ext -> queue
+    const desiredOrder = [ctxBtn, extBtn, qBtn].filter((n) => n && n.parentElement === bar);
+    for (let idx = 0; idx < desiredOrder.length; idx++) {
+      const node = desiredOrder[idx];
+      const currentAt = childEls(bar)[idx] || null;
+      if (node !== currentAt) {
+        bar.insertBefore(node, currentAt);
+      }
     }
   }
 
   function startObserver() {
-    if (observer || !document.body) return;
+    if (observer || !document.body || typeof MutationObserver !== "function") return;
     observer = new MutationObserver(() => {
       if (!currentState) return;
       if (observerTimer) clearTimeout(observerTimer);
@@ -836,19 +1246,23 @@ export function buildCompanionRuntimeBootstrapScript(): string {
         const existing = document.getElementById(BAR_ID);
         const enabled = new Set(currentState.enabledIds || []);
         const needsBar =
-          enabled.has("ag-external-models") ||
           enabled.has("ag-quota-ring") ||
+          enabled.has("ag-external-models") ||
           enabled.has("ag-sidebar-dispatch");
-        if (needsBar && (!existing || !existing.isConnected)) {
+        const anchor = needsBar ? findComposerAnchor() : null;
+        if (needsBar && anchor && (!existing || existing.parentElement !== anchor.container)) {
           syncControls(currentState);
+        } else if ((!needsBar || !anchor) && existing && existing.isConnected) {
+          existing.remove();
+          closeAllPopovers();
         }
-      }, 250);
+      }, 150);
     });
     observer.observe(document.body, { childList: true, subtree: true });
   }
 
   window.__mrmCompanion = {
-    version: 2,
+    version: TARGET_VERSION,
     update(nextState) {
       currentState = nextState;
       syncControls(currentState);
@@ -868,9 +1282,21 @@ export function buildCompanionRuntimeBootstrapScript(): string {
         clearTimeout(toastTimer);
         toastTimer = null;
       }
+      if (docPointerListener && typeof document.removeEventListener === "function") {
+        document.removeEventListener("pointerdown", docPointerListener, true);
+        docPointerListener = null;
+      }
+      if (docKeyListener && typeof document.removeEventListener === "function") {
+        document.removeEventListener("keydown", docKeyListener, true);
+        docKeyListener = null;
+      }
+      if (winResizeListener && typeof window.removeEventListener === "function") {
+        window.removeEventListener("resize", winResizeListener);
+        winResizeListener = null;
+      }
       extPopOpen = false;
       ctxPopOpen = false;
-      for (const id of [BAR_ID, EXT_POP_ID, CTX_POP_ID, TOAST_ID, STYLE_ID]) {
+      for (const id of [BAR_ID, EXT_POP_ID, CTX_POP_ID, TOAST_ID, STYLE_ID, ...LEGACY_STYLE_IDS]) {
         const node = document.getElementById(id);
         if (node) node.remove();
       }
@@ -940,7 +1366,7 @@ export async function syncInjectedPlugins(
 
       const probe = await evaluateOnCdpPage(
         target.webSocketDebuggerUrl,
-        `({ mounted: Boolean(window.__mrmCompanion && window.__mrmCompanion.version === 2), hasI18n: Boolean(window.__agyLocalization) })`,
+        `({ mounted: Boolean(window.__mrmCompanion && window.__mrmCompanion.version === ${COMPANION_RUNTIME_VERSION}), hasI18n: Boolean(window.__agyLocalization) })`,
         1500
       ) as { mounted?: boolean; hasI18n?: boolean } | null;
 

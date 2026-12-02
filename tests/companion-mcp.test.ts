@@ -721,14 +721,16 @@ describe("mac-remote-mcp Phase 2 companion MCP & worker engine", () => {
     assert.equal(fs.existsSync(installDir), false);
   });
 
-  it("7. Antigravity injector has zero HTML string sink and preserves open popover across v2 incremental updates", () => {
+  it("7. Antigravity injector has zero HTML string sink, anchors inside .agy-composer-footer, and preserves open popover across v3 updates", () => {
     const injectorSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src", "antigravity-injector.ts"), "utf8");
     assert.equal(injectorSrc.includes(["inner", "HTML"].join("")), false);
+    assert.equal(injectorSrc.includes(["outer", "HTML"].join("")), false);
+    assert.equal(injectorSrc.includes(["insert", "AdjacentHTML"].join("")), false);
 
     const payload = buildCompanionStatePayload(adminPort, companionToken);
-    assert.equal(payload.version, 2);
+    assert.equal(payload.version, 3);
 
-    // Lightweight DOM harness inside isolated VM to verify runtime behavior
+    // Lightweight Antigravity 2.0 DOM harness inside isolated VM to verify runtime anchoring & incremental updates
     class MockClassList {
       private set = new Set<string>();
       add(...names: string[]) {
@@ -759,9 +761,10 @@ describe("mac-remote-mcp Phase 2 companion MCP & worker engine", () => {
       tagName: string;
       id = "";
       _className = "";
-      textContent: string | null = "";
+      _textContent: string | null = "";
       value = "";
       type = "";
+      title = "";
       selected = false;
       children: MockElement[] = [];
       parentElement: MockElement | null = null;
@@ -781,24 +784,90 @@ describe("mac-remote-mcp Phase 2 companion MCP & worker engine", () => {
         this.classList = new MockClassList();
         this.classList.add(...String(val).split(/\s+/).filter(Boolean));
       }
+      get textContent(): string | null {
+        if (this.children.length > 0 && !this._textContent) {
+          return this.children.map((c) => c.textContent || "").join("");
+        }
+        return this._textContent;
+      }
+      set textContent(val: string | null) {
+        this._textContent = val;
+      }
       get firstChild(): MockElement | null {
+        return this.children[0] || null;
+      }
+      get firstElementChild(): MockElement | null {
         return this.children[0] || null;
       }
       get options(): MockElement[] {
         return this.children.filter((c) => c.tagName === "option");
       }
       get isConnected(): boolean {
-        return Boolean(this.parentElement);
+        let cur: MockElement | null = this;
+        while (cur.parentElement) cur = cur.parentElement;
+        return cur === body || cur === head || cur === html;
       }
       setAttribute(k: string, v: string) {
         this.attrs[k] = v;
       }
+      getAttribute(k: string): string | null {
+        return k in this.attrs ? this.attrs[k] : null;
+      }
+      matches(singleSel: string): boolean {
+        const s = singleSel.trim();
+        if (!s) return false;
+        if (s.startsWith(".")) return this.classList.contains(s.slice(1));
+        if (s.startsWith("#")) return this.id === s.slice(1);
+        const attrStart = s.match(/^([a-z0-9_-]+)?\[([a-zA-Z0-9_-]+)\^=['"]?([^'"\]]+)['"]?\]$/i);
+        if (attrStart) {
+          if (attrStart[1] && this.tagName !== attrStart[1].toLowerCase()) return false;
+          const v = this.attrs[attrStart[2]] || "";
+          return v.startsWith(attrStart[3]);
+        }
+        const attrHas = s.match(/^([a-z0-9_-]+)?\[([a-zA-Z0-9_-]+)\*=['"]?([^'"\]]+)['"]?\]$/i);
+        if (attrHas) {
+          if (attrHas[1] && this.tagName !== attrHas[1].toLowerCase()) return false;
+          const v = this.attrs[attrHas[2]] || "";
+          return v.includes(attrHas[3]);
+        }
+        return this.tagName === s.toLowerCase();
+      }
+      querySelectorAll(selector: string): MockElement[] {
+        const parts = selector.split(",").map((x) => x.trim()).filter(Boolean);
+        const out: MockElement[] = [];
+        const walk = (node: MockElement) => {
+          for (const c of node.children) {
+            if (parts.some((p) => c.matches(p))) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      }
+      querySelector(selector: string): MockElement | null {
+        return this.querySelectorAll(selector)[0] || null;
+      }
+      closest(selector: string): MockElement | null {
+        const parts = selector.split(",").map((x) => x.trim()).filter(Boolean);
+        let cur: MockElement | null = this;
+        while (cur) {
+          if (parts.some((p) => cur!.matches(p))) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      }
+      contains(target: unknown): boolean {
+        if (target === this) return true;
+        return this.children.some((c) => c.contains(target));
+      }
       appendChild(child: MockElement) {
+        if (child.parentElement) child.parentElement.removeChild(child);
         child.parentElement = this;
         this.children.push(child);
         return child;
       }
       insertBefore(child: MockElement, ref: MockElement | null) {
+        if (child.parentElement) child.parentElement.removeChild(child);
         child.parentElement = this;
         const idx = ref ? this.children.indexOf(ref) : -1;
         if (idx >= 0) this.children.splice(idx, 0, child);
@@ -819,18 +888,48 @@ describe("mac-remote-mcp Phase 2 companion MCP & worker engine", () => {
       addEventListener(ev: string, fn: (e?: unknown) => void) {
         (this.listeners[ev] ||= []).push(fn);
       }
+      removeEventListener() {}
       click() {
-        for (const fn of this.listeners.click || []) fn();
+        for (const fn of this.listeners.click || []) fn({});
       }
     }
 
     const head = new MockElement("head");
     const body = new MockElement("body");
     const html = new MockElement("html");
-    const sendBtn = new MockElement("button");
-    const composerBar = new MockElement("div");
-    composerBar.appendChild(sendBtn);
-    body.appendChild(composerBar);
+    body.className = "theme-standalone dark dark-theme theme-dark";
+
+    // Build authentic Antigravity 2.0 composer card while generating (no Send button, only Cancel)
+    const composerCard = new MockElement("div");
+    composerCard.className = "surface-composer-card";
+    const footer = new MockElement("div");
+    footer.className = "agy-composer-footer";
+    const leftGroup = new MockElement("div");
+    leftGroup.className = "flex min-w-0 flex-1 items-center gap-0";
+    const addCtxBtn = new MockElement("button");
+    addCtxBtn.setAttribute("aria-label", "Add context");
+    const modelWrap = new MockElement("div");
+    modelWrap.className = "flex items-center gap-0 min-w-0";
+    const modelBtn = new MockElement("button");
+    modelBtn.setAttribute("aria-label", "Select model, current: Gemini 4 Neon Extra High");
+    modelBtn.textContent = "Gemini 4 Neon Extra High";
+    modelWrap.appendChild(modelBtn);
+    leftGroup.appendChild(addCtxBtn);
+    leftGroup.appendChild(modelWrap);
+
+    const rightGroup = new MockElement("div");
+    rightGroup.className = "shrink-0 flex items-center gap-0.5";
+    const turboBtn = new MockElement("button");
+    turboBtn.textContent = "Turbo";
+    const cancelBtn = new MockElement("button");
+    cancelBtn.setAttribute("aria-label", "Cancel (⌃C)");
+    rightGroup.appendChild(turboBtn);
+    rightGroup.appendChild(cancelBtn);
+
+    footer.appendChild(leftGroup);
+    footer.appendChild(rightGroup);
+    composerCard.appendChild(footer);
+    body.appendChild(composerCard);
 
     const findById = (root: MockElement, id: string): MockElement | null => {
       if (root.id === id) return root;
@@ -848,7 +947,10 @@ describe("mac-remote-mcp Phase 2 companion MCP & worker engine", () => {
       createElement: (tag: string) => new MockElement(tag),
       createElementNS: (_ns: string, tag: string) => new MockElement(tag),
       getElementById: (id: string) => findById(head, id) || findById(body, id),
-      querySelector: (sel: string) => (sel.includes("submit") ? sendBtn : null),
+      querySelector: (sel: string) => body.querySelector(sel),
+      querySelectorAll: (sel: string) => body.querySelectorAll(sel),
+      addEventListener: () => {},
+      removeEventListener: () => {},
     };
 
     class MockMutationObserver {
@@ -873,25 +975,47 @@ describe("mac-remote-mcp Phase 2 companion MCP & worker engine", () => {
       update: (s: unknown) => string;
       unmount: () => void;
     };
-    assert.equal(runtime.version, 2);
+    assert.equal(runtime.version, 3);
 
     assert.equal(runtime.update(payload), "ok");
+    const mountedBar = sandboxDocument.getElementById("mac-remote-mcp-bar");
+    assert.ok(mountedBar);
+    assert.equal(mountedBar.parentElement, leftGroup);
+    assert.equal(mountedBar.classList.contains("mrm-floating"), false);
+    assert.equal(leftGroup.children.indexOf(mountedBar), leftGroup.children.indexOf(modelWrap) + 1);
+    assert.deepEqual(
+      mountedBar.children.map((c) => c.id),
+      ["mac-remote-mcp-ctx-btn", "mac-remote-mcp-ext-btn", "mac-remote-mcp-qbtn"]
+    );
+
     const extBtn = sandboxDocument.getElementById("mac-remote-mcp-ext-btn");
     assert.ok(extBtn);
 
-    // Open external model popover and inspect select DOM node identity
+    // Open external model popover and inspect DOM preservation across ticks
     extBtn.click();
     const extPop = sandboxDocument.getElementById("mac-remote-mcp-ext-pop");
     assert.ok(extPop?.classList.contains("is-open"));
     const childCountWhileOpen = extPop.children.length;
 
-    // Background update tick must NOT close or rebuild the open popover
+    // Background update tick must NOT close or rebuild the open popover, and updates queue badge cleanly
     const payloadTick = buildCompanionStatePayload(adminPort, companionToken);
     payloadTick.pendingQueueCount = 7;
     runtime.update(payloadTick);
     assert.equal(extPop.classList.contains("is-open"), true);
     assert.equal(extPop.children.length, childCountWhileOpen);
-    assert.equal(sandboxDocument.getElementById("mac-remote-mcp-qbtn")?.textContent, "队列: 7");
+    const qBtn = sandboxDocument.getElementById("mac-remote-mcp-qbtn");
+    assert.ok(qBtn?.querySelector(".mrm-q-badge")?.textContent === "7");
+
+    // Removing the composer card (e.g. navigating to Settings) must detach the bar rather than floating onto body
+    composerCard.remove();
+    runtime.update(payloadTick);
+    assert.equal(sandboxDocument.getElementById("mac-remote-mcp-bar"), null);
+    assert.equal(extPop.classList.contains("is-open"), false);
+
+    // Re-adding composer re-attaches neatly inside .agy-composer-footer
+    body.appendChild(composerCard);
+    runtime.update(payloadTick);
+    assert.equal(sandboxDocument.getElementById("mac-remote-mcp-bar")?.parentElement, leftGroup);
 
     runtime.unmount();
     assert.equal(sandboxDocument.getElementById("mac-remote-mcp-bar"), null);
