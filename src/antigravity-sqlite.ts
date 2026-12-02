@@ -260,14 +260,20 @@ function decodeGenerationRow(index: number, bytes: Uint8Array): DecodedGeneratio
 
 export function readLiveSessionFromSqlite(
   appDataDir: string,
-  requestedConversationId?: string
+  requestedConversationId?: string,
+  options?: { allowFallbackLatest?: boolean }
 ): LiveSessionTelemetry | null {
   if (!DatabaseSyncCtor) return null;
   const convDir = path.join(appDataDir, "conversations");
   if (!fs.existsSync(convDir)) return null;
 
+  const allowFallbackLatest = options?.allowFallbackLatest !== false;
   let conversationId = requestedConversationId?.trim() || "";
+  if (conversationId && !/^[a-zA-Z0-9_-]{6,120}$/.test(conversationId)) {
+    return null;
+  }
   if (!conversationId) {
+    if (!allowFallbackLatest) return null;
     try {
       const files = fs
         .readdirSync(convDir)

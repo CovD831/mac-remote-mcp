@@ -49,9 +49,11 @@ import {
   setDispatchMode,
 } from "./session-dispatch.js";
 import {
+  getAntigravityDataDir,
   getAntigravityTelemetryOverview,
   searchAntigravityTranscripts,
 } from "./antigravity-telemetry.js";
+import { readLiveSessionFromSqlite } from "./antigravity-sqlite.js";
 import { listCompanionExtensions, toggleCompanionExtension } from "./extensions-registry.js";
 import {
   getInjectorStatus,
@@ -173,6 +175,7 @@ async function restartNgrokLaunchAgent(domain: string, mcpPort: number): Promise
 }
 
 const COMPANION_SCOPED_PATHS = new Set([
+  "/api/companion/live-session",
   "/api/external-models",
   "/api/external-models/routing",
   "/api/dispatch/quick-open",
@@ -993,6 +996,19 @@ ${progArgsXml}
     }
 
     res.json({ ok: true, routeKey, geminiUrl, prompt, copied: true });
+  });
+
+  app.get("/api/companion/live-session", (req: Request, res: Response) => {
+    const rawId = typeof req.query.conversationId === "string" ? req.query.conversationId.trim() : "";
+    if (rawId && !/^[a-zA-Z0-9_-]{6,120}$/.test(rawId)) {
+      res.status(400).json({ ok: false, error: "Invalid conversationId" });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    const liveSession = rawId
+      ? readLiveSessionFromSqlite(getAntigravityDataDir(), rawId, { allowFallbackLatest: false })
+      : null;
+    res.json({ ok: true, conversationId: rawId, liveSession });
   });
 
   app.get("/api/external-models", (_req: Request, res: Response) => {

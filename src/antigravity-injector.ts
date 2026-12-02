@@ -29,12 +29,13 @@ export interface InjectorStatus {
   lastError: string;
 }
 
-export const COMPANION_RUNTIME_VERSION = 3;
+export const COMPANION_RUNTIME_VERSION = 4;
 
 export interface CompanionStatePayload {
-  version: 3;
+  version: 4;
   adminPort: number;
   companionToken: string;
+  requestedConversationId: string;
   enabledIds: string[];
   extensions: CompanionExtensionItem[];
   dispatch: ReturnType<typeof getDispatchOverview>;
@@ -186,6 +187,38 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 1200): Promise<T
   }
 }
 
+export function extractConversationIdFromUrl(rawHref: string): string {
+  const input = String(rawHref || "").trim();
+  if (!input) return "";
+  try {
+    const u = new URL(input, "https://127.0.0.1");
+    const m = u.pathname.match(
+      /\/(?:c|chat|conversation|conversations)\/([a-f0-9]{8}-[a-f0-9-]{12,}|[a-zA-Z0-9_-]{12,})/i
+    );
+    return m ? m[1] : "";
+  } catch {
+    return "";
+  }
+}
+
+export function isPrimaryAntigravityPage(t: CdpTarget): boolean {
+  if (!isAntigravityCdpTarget(t)) return false;
+  try {
+    const u = new URL(t.url);
+    if (
+      u.protocol === "app:" ||
+      u.protocol === "vscode-file:" ||
+      u.protocol === "file:" ||
+      u.protocol === "https:"
+    ) {
+      return true;
+    }
+    return /Antigravity/i.test(t.title || "");
+  } catch {
+    return false;
+  }
+}
+
 export async function discoverAntigravityTargets(
   ports: number[] = CANDIDATE_PORTS
 ): Promise<{ port: number; targets: CdpTarget[] } | null> {
@@ -201,7 +234,8 @@ export async function discoverAntigravityTargets(
     if (Array.isArray(list) && list.length > 0) {
       const pages = list.filter((t) => isAntigravityCdpTarget(t));
       if (pages.length > 0) {
-        return { port, targets: pages };
+        const primary = pages.filter((t) => isPrimaryAntigravityPage(t));
+        return { port, targets: primary.length > 0 ? primary : pages };
       }
     }
   }
@@ -293,7 +327,8 @@ function getNativeI18nBundle(): string {
 export function buildCompanionStatePayload(
   adminPort = 3848,
   companionToken = "",
-  activeConversationId = ""
+  activeConversationId = "",
+  allowFallbackLatest = false
 ): CompanionStatePayload {
   const effectiveToken = companionToken || cachedCompanionToken;
   const extensions = listCompanionExtensions();
@@ -301,7 +336,11 @@ export function buildCompanionStatePayload(
   const dispatch = getDispatchOverview();
   const externalModels = getExternalModelsPublicState();
   const telemetry = getAntigravityTelemetryOverview();
-  const liveSession = readLiveSessionFromSqlite(getAntigravityDataDir(), activeConversationId || undefined);
+  const liveSession = readLiveSessionFromSqlite(
+    getAntigravityDataDir(),
+    activeConversationId || undefined,
+    { allowFallbackLatest }
+  );
   const pluginStatus = getCompanionPluginStatus();
   const pendingQueueCount = listQueueTasks(30).filter((t) => t.status === "pending").length;
 
@@ -309,6 +348,7 @@ export function buildCompanionStatePayload(
     version: COMPANION_RUNTIME_VERSION,
     adminPort,
     companionToken: effectiveToken,
+    requestedConversationId: activeConversationId,
     enabledIds,
     extensions,
     dispatch,
@@ -323,8 +363,9 @@ export function buildCompanionStatePayload(
 }
 
 /**
- * Generates an idempotent v3 DOM runtime with strictly zero markup string assignment.
+ * Generates an idempotent v4 DOM runtime with strictly zero markup string assignment.
  * Anchors inside Antigravity 2.0's .agy-composer-footer right after the native model selector,
+ * tracks SPA route changes instantaneously via pushState/replaceState/popstate hooks + fast local fetch,
  * matches DESIGN.md Apple minimalist frosted styling, and never drifts to window edges.
  */
 export function buildCompanionRuntimeBootstrapScript(): string {
@@ -337,8 +378,8 @@ export function buildCompanionRuntimeBootstrapScript(): string {
     try { window.__mrmCompanion.unmount(); } catch {}
   }
 
-  const STYLE_ID = "mac-remote-mcp-style-v3";
-  const LEGACY_STYLE_IDS = ["mac-remote-mcp-style-v2", "mac-remote-mcp-style-v1"];
+  const STYLE_ID = "mac-remote-mcp-style-v4";
+  const LEGACY_STYLE_IDS = ["mac-remote-mcp-style-v3", "mac-remote-mcp-style-v2", "mac-remote-mcp-style-v1"];
   const BAR_ID = "mac-remote-mcp-bar";
   const EXT_BTN_ID = "mac-remote-mcp-ext-btn";
   const CTX_BTN_ID = "mac-remote-mcp-ctx-btn";
@@ -349,6 +390,34 @@ export function buildCompanionRuntimeBootstrapScript(): string {
   const SVG_NS = "http://www.w3.org/2000/svg";
   const CAT_COLORS = ["#0a84ff", "#bf5af2", "#30d158", "#ff9f0a", "#64d2ff"];
 
+  function extractConvId(href) {
+    if (!href) return "";
+    let pathname = "";
+    try {
+      if (typeof URL === "function") {
+        pathname = new URL(String(href), "https://127.0.0.1").pathname;
+      } else {
+        pathname = String(href).replace(/^[a-zA-Z0-9+.-]+:\\/\\/[^/?#]+/, "").split(/[?#]/)[0];
+      }
+    } catch {
+      pathname = String(href).split(/[?#]/)[0];
+    }
+    const m = pathname.match(/\\/(?:c|chat|conversation|conversations)\\/([a-f0-9]{8}-[a-f0-9-]{12,}|[a-zA-Z0-9_-]{12,})/i);
+    return m ? m[1] : "";
+  }
+
+  function currentHref() {
+    try {
+      if (typeof location !== "undefined" && location && typeof location.href === "string") {
+        return location.href;
+      }
+      if (window.location && typeof window.location.href === "string") {
+        return window.location.href;
+      }
+    } catch {}
+    return "";
+  }
+
   let currentState = null;
   let extPopOpen = false;
   let ctxPopOpen = false;
@@ -358,6 +427,19 @@ export function buildCompanionRuntimeBootstrapScript(): string {
   let docPointerListener = null;
   let docKeyListener = null;
   let winResizeListener = null;
+
+  let lastSeenHref = currentHref();
+  let activeConvId = extractConvId(lastSeenHref);
+  let liveFetchSeq = 0;
+  let liveLoading = false;
+  const sessionCache = new Map();
+  let routePollTimer = null;
+  let liveRefreshTimer = null;
+  let popstateListener = null;
+  let hashchangeListener = null;
+  let hookedHistory = null;
+  let origPushState = null;
+  let origReplaceState = null;
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -704,11 +786,13 @@ export function buildCompanionRuntimeBootstrapScript(): string {
   function updateQuotaChipVisual(btn, state) {
     clearChildren(btn);
     const live = state?.liveSession;
-    const pct = Math.max(0, Math.min(100, Math.round(live?.context?.pct || 0)));
-    const tps = Number(live?.latestTurn?.tps || 0);
+    const pct = liveLoading ? 0 : Math.max(0, Math.min(100, Math.round(live?.context?.pct || 0)));
+    const tps = liveLoading ? 0 : Number(live?.latestTurn?.tps || 0);
     const recent = Array.isArray(live?.recentTurns) ? live.recentTurns : [];
-    const cacheDrop = Boolean(recent.length > 0 && recent[recent.length - 1]?.cacheDrop);
-    const strokeColor = pct >= 90 ? "#ff453a" : (pct >= 75 || cacheDrop ? "#ff9f0a" : (live ? "#30d158" : "currentColor"));
+    const cacheDrop = !liveLoading && Boolean(recent.length > 0 && recent[recent.length - 1]?.cacheDrop);
+    const strokeColor = liveLoading
+      ? "currentColor"
+      : (pct >= 90 ? "#ff453a" : (pct >= 75 || cacheDrop ? "#ff9f0a" : (live ? "#30d158" : "currentColor")));
 
     const svg = svgEl("svg", { width: "13", height: "13", viewBox: "0 0 18 18" });
     const r = 6.5;
@@ -726,15 +810,15 @@ export function buildCompanionRuntimeBootstrapScript(): string {
     }));
     btn.appendChild(svg);
 
-    const primaryText = live
-      ? pct + "%"
-      : String(state?.telemetry?.window5h?.turns || 0) + " 轮";
+    const primaryText = liveLoading
+      ? "…"
+      : (live ? pct + "%" : "0%");
     btn.appendChild(el("span", "", primaryText));
-    if (live && tps > 0) {
+    if (!liveLoading && live && tps > 0) {
       btn.appendChild(el("span", "mrm-chip-sub", "· " + Math.round(tps) + "/s"));
     }
-    btn.classList.toggle("mrm-crit", pct >= 90);
-    btn.classList.toggle("mrm-warn", pct < 90 && (pct >= 75 || cacheDrop));
+    btn.classList.toggle("mrm-crit", !liveLoading && pct >= 90);
+    btn.classList.toggle("mrm-warn", !liveLoading && pct < 90 && (pct >= 75 || cacheDrop));
     btn.classList.toggle("is-open", ctxPopOpen);
   }
 
@@ -988,7 +1072,12 @@ export function buildCompanionRuntimeBootstrapScript(): string {
         }
       }
     } else {
-      pop.appendChild(el("div", "mrm-hint-box", "当前会话暂无活跃 SQLite 遥测记录"));
+      const msg = liveLoading
+        ? "正在切换并读取当前会话上下文..."
+        : (!activeConvId
+          ? "新会话尚未开始，发送首条消息后将自动显示实时上下文与性能"
+          : "当前会话暂无活跃 SQLite 遥测记录");
+      pop.appendChild(el("div", "mrm-hint-box", msg));
     }
 
     const w5 = state.telemetry?.window5h;
@@ -1112,9 +1201,142 @@ export function buildCompanionRuntimeBootstrapScript(): string {
     btn.title = count > 0 ? "向 Gemini Web 快捷派单（" + count + " 个待处理）" : "向 Gemini Web 快捷派单";
   }
 
+  function cacheSessionEntry(convId, liveSession) {
+    if (!convId) return;
+    if (sessionCache.has(convId)) sessionCache.delete(convId);
+    sessionCache.set(convId, liveSession || null);
+    if (sessionCache.size > 24) {
+      const oldest = sessionCache.keys().next().value;
+      if (oldest) sessionCache.delete(oldest);
+    }
+  }
+
+  function repaintContextUi() {
+    if (!currentState) return;
+    const ctxBtn = document.getElementById(CTX_BTN_ID);
+    if (ctxBtn) updateQuotaChipVisual(ctxBtn, currentState);
+    if (ctxPopOpen) {
+      const pop = document.getElementById(CTX_POP_ID);
+      if (pop) {
+        renderCtxPopoverContents(pop, currentState);
+        if (ctxBtn) positionPopover(pop, ctxBtn);
+      }
+    }
+  }
+
+  async function fetchLiveSession(convId, showLoadingIfCold) {
+    if (!currentState || !convId) {
+      liveLoading = false;
+      if (currentState) currentState.liveSession = null;
+      repaintContextUi();
+      return;
+    }
+    const seq = ++liveFetchSeq;
+    const hasCached = sessionCache.has(convId);
+    if (showLoadingIfCold && !hasCached) {
+      currentState.liveSession = null;
+      liveLoading = true;
+      repaintContextUi();
+    }
+    try {
+      const url = "http://127.0.0.1:" + currentState.adminPort + "/api/companion/live-session?conversationId=" + encodeURIComponent(convId);
+      const headers = {};
+      if (currentState.companionToken) {
+        headers["X-Companion-Token"] = currentState.companionToken;
+      }
+      const resp = await fetch(url, { method: "GET", headers, cache: "no-store" });
+      const out = await resp.json();
+      if (seq !== liveFetchSeq || convId !== activeConvId) return;
+      liveLoading = false;
+      if (out && out.ok) {
+        const live = out.liveSession || null;
+        cacheSessionEntry(convId, live);
+        if (currentState) {
+          currentState.liveSession = live;
+          currentState.requestedConversationId = convId;
+        }
+      }
+      repaintContextUi();
+    } catch {
+      if (seq !== liveFetchSeq || convId !== activeConvId) return;
+      liveLoading = false;
+      repaintContextUi();
+    }
+  }
+
+  function handleRouteMaybeChanged() {
+    const href = currentHref();
+    if (href === lastSeenHref) return;
+    lastSeenHref = href;
+    const nextConvId = extractConvId(href);
+    if (nextConvId === activeConvId) return;
+    activeConvId = nextConvId;
+    liveFetchSeq++;
+    if (!currentState) return;
+
+    if (!nextConvId) {
+      liveLoading = false;
+      currentState.liveSession = null;
+      currentState.requestedConversationId = "";
+      repaintContextUi();
+      return;
+    }
+    if (sessionCache.has(nextConvId)) {
+      currentState.liveSession = sessionCache.get(nextConvId) || null;
+      currentState.requestedConversationId = nextConvId;
+      liveLoading = false;
+      repaintContextUi();
+      void fetchLiveSession(nextConvId, false);
+      return;
+    }
+    void fetchLiveSession(nextConvId, true);
+  }
+
+  function ensureRouteWatchers() {
+    const hist = typeof history !== "undefined" ? history : window.history;
+    if (hist && !hookedHistory && typeof hist.pushState === "function") {
+      hookedHistory = hist;
+      origPushState = hist.pushState;
+      origReplaceState = hist.replaceState;
+      hist.pushState = function () {
+        const ret = origPushState.apply(this, arguments);
+        handleRouteMaybeChanged();
+        return ret;
+      };
+      if (typeof origReplaceState === "function") {
+        hist.replaceState = function () {
+          const ret = origReplaceState.apply(this, arguments);
+          handleRouteMaybeChanged();
+          return ret;
+        };
+      }
+    }
+    if (!popstateListener && typeof window.addEventListener === "function") {
+      popstateListener = () => handleRouteMaybeChanged();
+      window.addEventListener("popstate", popstateListener);
+    }
+    if (!hashchangeListener && typeof window.addEventListener === "function") {
+      hashchangeListener = () => handleRouteMaybeChanged();
+      window.addEventListener("hashchange", hashchangeListener);
+    }
+    if (!routePollTimer) {
+      routePollTimer = setInterval(handleRouteMaybeChanged, 250);
+    }
+    if (!liveRefreshTimer) {
+      liveRefreshTimer = setInterval(() => {
+        if (typeof document !== "undefined" && Boolean(document.hidden)) return;
+        if (!currentState || !activeConvId) return;
+        const enabled = new Set(currentState.enabledIds || []);
+        if (!enabled.has("ag-quota-ring")) return;
+        void fetchLiveSession(activeConvId, false);
+      }, 2500);
+    }
+  }
+
   function syncControls(state) {
     ensureStyles();
     ensureGlobalListeners();
+    ensureRouteWatchers();
     const enabled = new Set(state.enabledIds || []);
 
     const compactEnabled = enabled.has("ag-i18n-compact");
@@ -1264,7 +1486,40 @@ export function buildCompanionRuntimeBootstrapScript(): string {
   window.__mrmCompanion = {
     version: TARGET_VERSION,
     update(nextState) {
-      currentState = nextState;
+      const href = currentHref();
+      lastSeenHref = href;
+      const curUrlConvId = extractConvId(href);
+      activeConvId = curUrlConvId;
+      const pushedConvId = typeof nextState?.requestedConversationId === "string"
+        ? nextState.requestedConversationId
+        : "";
+      const isStaleSessionPush = Boolean(
+        currentState &&
+        typeof nextState?.requestedConversationId === "string" &&
+        pushedConvId !== curUrlConvId
+      );
+
+      if (isStaleSessionPush) {
+        const preservedLive = curUrlConvId
+          ? (sessionCache.has(curUrlConvId) ? sessionCache.get(curUrlConvId) : currentState.liveSession)
+          : null;
+        currentState = {
+          ...nextState,
+          requestedConversationId: curUrlConvId,
+          liveSession: preservedLive || null,
+        };
+        if (curUrlConvId) {
+          void fetchLiveSession(curUrlConvId, false);
+        }
+      } else {
+        liveLoading = false;
+        currentState = nextState;
+        if (curUrlConvId && pushedConvId === curUrlConvId) {
+          cacheSessionEntry(curUrlConvId, nextState.liveSession || null);
+        } else if (!curUrlConvId && !nextState?.liveSession) {
+          currentState.liveSession = null;
+        }
+      }
       syncControls(currentState);
       startObserver();
       return "ok";
@@ -1282,6 +1537,29 @@ export function buildCompanionRuntimeBootstrapScript(): string {
         clearTimeout(toastTimer);
         toastTimer = null;
       }
+      if (routePollTimer) {
+        clearInterval(routePollTimer);
+        routePollTimer = null;
+      }
+      if (liveRefreshTimer) {
+        clearInterval(liveRefreshTimer);
+        liveRefreshTimer = null;
+      }
+      if (hookedHistory) {
+        if (origPushState) hookedHistory.pushState = origPushState;
+        if (origReplaceState) hookedHistory.replaceState = origReplaceState;
+        hookedHistory = null;
+        origPushState = null;
+        origReplaceState = null;
+      }
+      if (popstateListener && typeof window.removeEventListener === "function") {
+        window.removeEventListener("popstate", popstateListener);
+        popstateListener = null;
+      }
+      if (hashchangeListener && typeof window.removeEventListener === "function") {
+        window.removeEventListener("hashchange", hashchangeListener);
+        hashchangeListener = null;
+      }
       if (docPointerListener && typeof document.removeEventListener === "function") {
         document.removeEventListener("pointerdown", docPointerListener, true);
         docPointerListener = null;
@@ -1294,6 +1572,9 @@ export function buildCompanionRuntimeBootstrapScript(): string {
         window.removeEventListener("resize", winResizeListener);
         winResizeListener = null;
       }
+      sessionCache.clear();
+      liveFetchSeq++;
+      liveLoading = false;
       extPopOpen = false;
       ctxPopOpen = false;
       for (const id of [BAR_ID, EXT_POP_ID, CTX_POP_ID, TOAST_ID, STYLE_ID, ...LEGACY_STYLE_IDS]) {
@@ -1354,14 +1635,13 @@ export async function syncInjectedPlugins(
       try {
         const rawHref = await evaluateOnCdpPage(target.webSocketDebuggerUrl, "location.href", 1200);
         if (typeof rawHref === "string") {
-          const m = rawHref.match(/([a-f0-9]{8}-[a-f0-9-]{12,}|[a-zA-Z0-9_-]{8,})/);
-          if (m) activeConvId = m[1];
+          activeConvId = extractConversationIdFromUrl(rawHref);
         }
       } catch {
         // ignore URL inspection errors
       }
 
-      const payload = buildCompanionStatePayload(adminPort, effectiveToken, activeConvId);
+      const payload = buildCompanionStatePayload(adminPort, effectiveToken, activeConvId, false);
       const wantI18n = payload.enabledIds.includes("ag-i18n-compact");
 
       const probe = await evaluateOnCdpPage(

@@ -11,6 +11,7 @@ import {
   buildCompanionRuntimeBootstrapScript,
   buildCompanionStatePayload,
   discoverAntigravityTargets,
+  extractConversationIdFromUrl,
   isAntigravityCdpTarget,
   isAntigravityVersionInfo,
 } from "../src/antigravity-injector.js";
@@ -721,14 +722,34 @@ describe("mac-remote-mcp Phase 2 companion MCP & worker engine", () => {
     assert.equal(fs.existsSync(installDir), false);
   });
 
-  it("7. Antigravity injector has zero HTML string sink, anchors inside .agy-composer-footer, and preserves open popover across v3 updates", () => {
+  it("7. Antigravity injector has zero HTML string sink, anchors cleanly, and switches conversations in 0ms without stale leaks", async () => {
     const injectorSrc = fs.readFileSync(path.join(PROJECT_ROOT, "src", "antigravity-injector.ts"), "utf8");
     assert.equal(injectorSrc.includes(["inner", "HTML"].join("")), false);
     assert.equal(injectorSrc.includes(["outer", "HTML"].join("")), false);
     assert.equal(injectorSrc.includes(["insert", "AdjacentHTML"].join("")), false);
 
-    const payload = buildCompanionStatePayload(adminPort, companionToken);
-    assert.equal(payload.version, 3);
+    assert.equal(
+      extractConversationIdFromUrl(
+        "https://127.0.0.1:62187/c/f6de3c6f-6d48-45c3-af6f-3c0ef6cc71bf?project=433aa646-d19e-4854-9eaf-a054587599d8"
+      ),
+      "f6de3c6f-6d48-45c3-af6f-3c0ef6cc71bf"
+    );
+    assert.equal(
+      extractConversationIdFromUrl("https://127.0.0.1:62187/?project=433aa646-d19e-4854-9eaf-a054587599d8"),
+      ""
+    );
+    assert.equal(
+      extractConversationIdFromUrl("https://localhost:62187/new?project=433aa646-d19e-4854-9eaf-a054587599d8"),
+      ""
+    );
+
+    const payload = buildCompanionStatePayload(
+      adminPort,
+      companionToken,
+      "11111111-1111-1111-1111-111111111111"
+    );
+    assert.equal(payload.version, 4);
+    assert.equal(payload.requestedConversationId, "11111111-1111-1111-1111-111111111111");
 
     // Lightweight Antigravity 2.0 DOM harness inside isolated VM to verify runtime anchoring & incremental updates
     class MockClassList {
@@ -958,14 +979,73 @@ describe("mac-remote-mcp Phase 2 companion MCP & worker engine", () => {
       disconnect() {}
     }
 
-    const sandboxWindow: Record<string, unknown> = {};
+    const makeLiveMock = (convId: string, pct: number, tps: number) => ({
+      source: "sqlite" as const,
+      conversationId: convId,
+      modelName: "Gemini 4 Neon",
+      context: { usedTokens: Math.round(pct * 5000), maxTokens: 500000, remainingTokens: Math.round((100 - pct) * 5000), pct, categories: [] },
+      latestTurn: { inputTokens: 1000, cacheReadTokens: 4000, outputTokens: 200, thinkingTokens: 0, responseTokens: 200, cacheHitPct: 80, ttftMs: 420, streamingMs: 1200, tps },
+      speedHistory: [tps],
+      ttftHistory: [420],
+      perModel: [],
+      recentTurns: [{ index: 0, modelName: "Gemini 4 Neon", inputTokens: 1000, cacheReadTokens: 4000, outputTokens: 200, thinkingTokens: 0, cacheHitPct: 80, ttftMs: 420, tps, cacheDrop: false }],
+      totals: { requests: 1, inputTokens: 1000, cacheReadTokens: 4000, outputTokens: 200, thinkingTokens: 0, responseTokens: 200, cacheHitPct: 80, cacheDropCount: 0, compactions: 0, avgTps: tps, peakTps: tps, minTps: tps, avgTtftMs: 420, estimatedCostUsd: 0.01 },
+    });
+
+    const conv1 = "11111111-1111-1111-1111-111111111111";
+    const conv2 = "22222222-2222-2222-2222-222222222222";
+    const mockLocation = {
+      href: `https://127.0.0.1:62187/c/${conv1}?project=99999999-9999-9999-9999-999999999999`,
+    };
+    const rawPushState = (_state: unknown, _title: string, nextUrl?: string | URL | null) => {
+      if (nextUrl) {
+        mockLocation.href = new URL(String(nextUrl), mockLocation.href).href;
+      }
+    };
+    const rawReplaceState = (_state: unknown, _title: string, nextUrl?: string | URL | null) => {
+      if (nextUrl) {
+        mockLocation.href = new URL(String(nextUrl), mockLocation.href).href;
+      }
+    };
+    const mockHistory = {
+      pushState: rawPushState,
+      replaceState: rawReplaceState,
+    };
+
+    const fetchCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+    let pendingResolve: (() => void) | null = null;
+    const mockFetch = (url: string, init?: { headers?: Record<string, string> }) => {
+      fetchCalls.push({ url: String(url), headers: init?.headers || {} });
+      return new Promise<{ json: () => Promise<unknown> }>((resolve) => {
+        pendingResolve = () =>
+          resolve({
+            json: async () => ({
+              ok: true,
+              conversationId: conv2,
+              liveSession: makeLiveMock(conv2, 82, 310),
+            }),
+          });
+      });
+    };
+
+    const sandboxWindow: Record<string, unknown> = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      location: mockLocation,
+      history: mockHistory,
+    };
     const ctx = vm.createContext({
       window: sandboxWindow,
       document: sandboxDocument,
+      location: mockLocation,
+      history: mockHistory,
+      URL,
       MutationObserver: MockMutationObserver,
       setTimeout,
       clearTimeout,
-      fetch: async () => ({ json: async () => ({}) }),
+      setInterval,
+      clearInterval,
+      fetch: mockFetch,
     });
 
     const mountStatus = vm.runInContext(buildCompanionRuntimeBootstrapScript(), ctx);
@@ -975,8 +1055,9 @@ describe("mac-remote-mcp Phase 2 companion MCP & worker engine", () => {
       update: (s: unknown) => string;
       unmount: () => void;
     };
-    assert.equal(runtime.version, 3);
+    assert.equal(runtime.version, 4);
 
+    payload.liveSession = makeLiveMock(conv1, 56, 200);
     assert.equal(runtime.update(payload), "ok");
     const mountedBar = sandboxDocument.getElementById("mac-remote-mcp-bar");
     assert.ok(mountedBar);
@@ -987,6 +1068,34 @@ describe("mac-remote-mcp Phase 2 companion MCP & worker engine", () => {
       mountedBar.children.map((c) => c.id),
       ["mac-remote-mcp-ctx-btn", "mac-remote-mcp-ext-btn", "mac-remote-mcp-qbtn"]
     );
+    const ctxBtn = sandboxDocument.getElementById("mac-remote-mcp-ctx-btn");
+    assert.ok(ctxBtn?.textContent?.includes("56%"));
+
+    // Navigate SPA route via history.pushState to conv2 -> clears previous 56% IMMEDIATELY (0ms) and fetches conv2
+    mockHistory.pushState(null, "", `/c/${conv2}?project=99999999-9999-9999-9999-999999999999`);
+    assert.equal(fetchCalls.length, 1);
+    assert.ok(fetchCalls[0].url.includes(`/api/companion/live-session?conversationId=${conv2}`));
+    assert.equal(fetchCalls[0].headers["X-Companion-Token"], companionToken);
+    assert.equal(ctxBtn?.textContent?.includes("56%"), false, "Must immediately clear stale previous session");
+    assert.ok(ctxBtn?.textContent?.includes("…"));
+
+    // Resolve live fetch for conv2 -> updates to 82% immediately
+    assert.ok(pendingResolve);
+    pendingResolve();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(ctxBtn?.textContent?.includes("82%"));
+
+    // Simulate a late 12s push from backend carrying stale conv1 telemetry while UI is already on conv2
+    const stalePush = buildCompanionStatePayload(adminPort, companionToken, conv1);
+    stalePush.liveSession = makeLiveMock(conv1, 56, 200);
+    runtime.update(stalePush);
+    assert.ok(ctxBtn?.textContent?.includes("82%"), "Stale backend push must not overwrite current conv2 telemetry");
+
+    // Navigate to blank new chat (/?project=...) -> must clear immediately to 0% without fetching project UUID
+    const fetchCountBeforeBlank = fetchCalls.length;
+    mockHistory.pushState(null, "", "/?project=99999999-9999-9999-9999-999999999999");
+    assert.equal(ctxBtn?.textContent, "0%");
+    assert.equal(fetchCalls.length, fetchCountBeforeBlank);
 
     const extBtn = sandboxDocument.getElementById("mac-remote-mcp-ext-btn");
     assert.ok(extBtn);
@@ -1020,6 +1129,8 @@ describe("mac-remote-mcp Phase 2 companion MCP & worker engine", () => {
     runtime.unmount();
     assert.equal(sandboxDocument.getElementById("mac-remote-mcp-bar"), null);
     assert.equal(sandboxWindow.__mrmCompanion, undefined);
+    assert.equal(mockHistory.pushState, rawPushState);
+    assert.equal(mockHistory.replaceState, rawReplaceState);
   });
 
   it("8. CDP target discovery rejects Edge/Chrome web tabs and accepts Antigravity workbench pages", async () => {

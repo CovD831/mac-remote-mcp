@@ -757,6 +757,27 @@ describe("mac-remote-mcp E2E", () => {
     assert.equal(compRoutingRes.status, 200);
     assert.equal(compRoutingRes.headers.get("access-control-allow-origin"), "https://127.0.0.1:9443");
 
+    // Companion live-session endpoint: auth guard, validation, strict CORS, and non-fallback empty result
+    const liveUnauth = await fetch(`${adminBase}/api/companion/live-session?conversationId=11111111-1111-1111-1111-111111111111`);
+    assert.equal(liveUnauth.status, 401);
+
+    const liveInvalid = await fetch(`${adminBase}/api/companion/live-session?conversationId=../etc`, {
+      headers: { "X-Companion-Token": companionToken },
+    });
+    assert.equal(liveInvalid.status, 400);
+
+    const liveOk = await fetch(`${adminBase}/api/companion/live-session?conversationId=`, {
+      headers: {
+        "X-Companion-Token": companionToken,
+        Origin: "https://127.0.0.1:62187",
+      },
+    });
+    assert.equal(liveOk.status, 200);
+    assert.equal(liveOk.headers.get("access-control-allow-origin"), "https://127.0.0.1:62187");
+    const liveJson = (await liveOk.json()) as { ok: boolean; liveSession: unknown };
+    assert.equal(liveJson.ok, true);
+    assert.equal(liveJson.liveSession, null);
+
     const rebindStatus = await rawHttp("GET", "/api/state", {
       Host: "evil.example.com",
       "X-Admin-Token": adminToken,
