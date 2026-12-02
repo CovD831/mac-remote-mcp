@@ -10,6 +10,9 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import {
   buildCompanionRuntimeBootstrapScript,
   buildCompanionStatePayload,
+  discoverAntigravityTargets,
+  isAntigravityCdpTarget,
+  isAntigravityVersionInfo,
 } from "../src/antigravity-injector.js";
 import { PROJECT_ROOT } from "../src/config.js";
 import {
@@ -893,5 +896,147 @@ describe("mac-remote-mcp Phase 2 companion MCP & worker engine", () => {
     runtime.unmount();
     assert.equal(sandboxDocument.getElementById("mac-remote-mcp-bar"), null);
     assert.equal(sandboxWindow.__mrmCompanion, undefined);
+  });
+
+  it("8. CDP target discovery rejects Edge/Chrome web tabs and accepts Antigravity workbench pages", async () => {
+    assert.equal(
+      isAntigravityVersionInfo({
+        Browser: "Edg/158.0.4370.45",
+        "User-Agent": "Mozilla/5.0 Chrome/153.0.0.0 Safari/537.36 Edg/153.0.4234.0",
+      }),
+      false
+    );
+    assert.equal(
+      isAntigravityVersionInfo({
+        Browser: "Chrome/134.0.0.0",
+        "User-Agent": "Mozilla/5.0 Antigravity/2.0 Electron/35.0",
+      }),
+      true
+    );
+
+    assert.equal(
+      isAntigravityCdpTarget({
+        id: "t1",
+        type: "page",
+        title: "X",
+        url: "https://x.com/i/bookmarks",
+        webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/page/1",
+      }),
+      false
+    );
+    assert.equal(
+      isAntigravityCdpTarget({
+        id: "t2",
+        type: "page",
+        title: "Blank",
+        url: "about:blank",
+        webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/page/2",
+      }),
+      false
+    );
+    assert.equal(
+      isAntigravityCdpTarget({
+        id: "t3",
+        type: "page",
+        title: "DevTools",
+        url: "devtools://devtools/bundled/inspector.html",
+        webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/3",
+      }),
+      false
+    );
+    assert.equal(
+      isAntigravityCdpTarget({
+        id: "t4",
+        type: "page",
+        title: "Extension",
+        url: "chrome-extension://abc/bg.html",
+        webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/4",
+      }),
+      false
+    );
+
+    for (const url of [
+      "app://antigravity/index.html",
+      "vscode-file://vscode-app/workbench.html",
+      "file:///Applications/Antigravity.app/index.html",
+      "https://127.0.0.1:50053/index.html",
+    ]) {
+      assert.equal(
+        isAntigravityCdpTarget({
+          id: "ok",
+          type: "page",
+          title: "Antigravity",
+          url,
+          webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/ok",
+        }),
+        true,
+        `Expected Antigravity URL ${url} to be accepted`
+      );
+    }
+
+    let mode: "edge" | "antigravity" = "edge";
+    const cdpMock = await createMockServer((req, _body, res) => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/json/version") {
+        res.end(
+          JSON.stringify(
+            mode === "edge"
+              ? {
+                  Browser: "Edg/158.0.4370.45",
+                  "User-Agent": "Mozilla/5.0 Edg/153.0.4234.0",
+                }
+              : {
+                  Browser: "Chrome/134.0.0.0",
+                  "User-Agent": "Mozilla/5.0 Antigravity/2.0 Electron/35.0",
+                }
+          )
+        );
+        return;
+      }
+      if (req.url === "/json/list") {
+        res.end(
+          JSON.stringify(
+            mode === "edge"
+              ? [
+                  {
+                    id: "edge-1",
+                    type: "page",
+                    title: "X",
+                    url: "https://x.com/i/bookmarks",
+                    webSocketDebuggerUrl: "ws://127.0.0.1:9333/devtools/page/edge-1",
+                  },
+                ]
+              : [
+                  {
+                    id: "ag-1",
+                    type: "page",
+                    title: "Antigravity",
+                    url: "app://antigravity/index.html",
+                    webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/ag-1",
+                  },
+                ]
+          )
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+
+    try {
+      const mockPort = Number(new URL(cdpMock.url).port);
+      mode = "edge";
+      const edgeResult = await discoverAntigravityTargets([mockPort]);
+      assert.equal(edgeResult, null);
+
+      mode = "antigravity";
+      const agResult = await discoverAntigravityTargets([mockPort]);
+      assert.ok(agResult);
+      assert.equal(agResult.port, mockPort);
+      assert.equal(agResult.targets.length, 1);
+      assert.equal(agResult.targets[0].id, "ag-1");
+    } finally {
+      await cdpMock.close();
+    }
   });
 });

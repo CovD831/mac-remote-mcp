@@ -148,7 +148,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }.resume()
     }
 
+    private func isHealthEndpointUp(adminPort: Int) -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:\(adminPort)/api/health") else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 0.8
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        URLSession.shared.dataTask(with: req) { _, resp, _ in
+            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                ok = true
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 1.0)
+        return ok
+    }
+
+    private func kickstartLaunchAgent(plistPath: String) {
+        let domain = "gui/\(getuid())"
+        let serviceTarget = "\(domain)/com.mac-remote-mcp.server"
+
+        let kick = Process()
+        kick.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        kick.arguments = ["kickstart", "-k", serviceTarget]
+        kick.standardOutput = FileHandle.nullDevice
+        kick.standardError = FileHandle.nullDevice
+        if (try? kick.run()) != nil {
+            kick.waitUntilExit()
+            if kick.terminationStatus == 0 { return }
+        }
+
+        let boot = Process()
+        boot.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        boot.arguments = ["bootstrap", domain, plistPath]
+        boot.standardOutput = FileHandle.nullDevice
+        boot.standardError = FileHandle.nullDevice
+        if (try? boot.run()) != nil {
+            boot.waitUntilExit()
+        }
+    }
+
     private func spawnLocalBackend(adminPort: Int, completion: @escaping () -> Void) {
+        let plistPath = NSHomeDirectory() + "/Library/LaunchAgents/com.mac-remote-mcp.server.plist"
+        if FileManager.default.fileExists(atPath: plistPath) {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { completion(); return }
+                self.kickstartLaunchAgent(plistPath: plistPath)
+                for _ in 0..<20 {
+                    Thread.sleep(forTimeInterval: 0.25)
+                    if self.isHealthEndpointUp(adminPort: adminPort) {
+                        completion()
+                        return
+                    }
+                }
+                self.spawnChildNodeBackend(adminPort: adminPort, completion: completion)
+            }
+            return
+        }
+        spawnChildNodeBackend(adminPort: adminPort, completion: completion)
+    }
+
+    private func spawnChildNodeBackend(adminPort: Int, completion: @escaping () -> Void) {
         let root = resolveProjectRoot()
         let entry = root + "/dist/index.js"
         guard FileManager.default.fileExists(atPath: entry) else { completion(); return }
@@ -170,11 +230,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        DispatchQueue.global().async {
+        DispatchQueue.global().async { [weak self] in
             for _ in 0..<16 {
                 Thread.sleep(forTimeInterval: 0.25)
-                if let u = URL(string: "http://127.0.0.1:\(adminPort)/api/health"),
-                   let _ = try? Data(contentsOf: u) {
+                if self?.isHealthEndpointUp(adminPort: adminPort) == true {
                     break
                 }
             }

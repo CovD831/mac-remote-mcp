@@ -254,6 +254,12 @@ struct CompanionTabView: View {
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1).truncationMode(.middle)
+                                    if !p.lastError.isEmpty {
+                                        Text("同步失败：\(p.lastError)")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(Color.orange)
+                                            .lineLimit(1).truncationMode(.tail)
+                                    }
                                 }
                                 Spacer()
                                 Button("拉取模型") { store.syncExternalProvider(id: p.id) }
@@ -301,38 +307,59 @@ struct CompanionTabView: View {
         let currentTag = (!current.providerId.isEmpty && !current.modelId.isEmpty)
             ? "\(current.providerId)::\(current.modelId)"
             : ""
-        return HStack(spacing: DS.sm) {
-            Text(title)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            Picker(
-                "",
-                selection: Binding<String>(
-                    get: { currentTag },
-                    set: { val in
-                        if val.isEmpty {
-                            onPick(ExternalModelRefItem(providerId: "", modelId: ""))
-                            return
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: DS.sm) {
+                Text(title)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                Picker(
+                    "",
+                    selection: Binding<String>(
+                        get: { currentTag },
+                        set: { val in
+                            if val.isEmpty {
+                                onPick(ExternalModelRefItem(providerId: "", modelId: ""))
+                                return
+                            }
+                            if let sep = val.range(of: "::") {
+                                let pid = String(val[..<sep.lowerBound])
+                                let mid = String(val[sep.upperBound...])
+                                onPick(ExternalModelRefItem(providerId: pid, modelId: mid))
+                            }
                         }
-                        if let sep = val.range(of: "::") {
-                            let pid = String(val[..<sep.lowerBound])
-                            let mid = String(val[sep.upperBound...])
-                            onPick(ExternalModelRefItem(providerId: pid, modelId: mid))
+                    )
+                ) {
+                    Text("— 请选择模型 —").tag("")
+                    ForEach(available) { m in
+                        Text(m.displayLabel).tag(m.id)
+                    }
+                    if !currentTag.isEmpty && !available.contains(where: { $0.id == currentTag }) {
+                        Text(current.modelId).tag(currentTag)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 320)
+                Spacer()
+            }
+            if available.isEmpty {
+                HStack(spacing: DS.sm) {
+                    Text("暂无可用外部模型：请启动 Magpie 本地网关，或点击「添加供应商」配置 DeepSeek / OpenAI / Anthropic / Gemini")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("添加供应商") {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            addProviderExpanded = true
                         }
                     }
-                )
-            ) {
-                Text("— 请选择模型 —").tag("")
-                ForEach(available) { m in
-                    Text(m.displayLabel).tag(m.id)
+                    .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                    .fixedSize()
                 }
-                if !currentTag.isEmpty && !available.contains(where: { $0.id == currentTag }) {
-                    Text(current.modelId).tag(currentTag)
-                }
+                .padding(.horizontal, DS.sm)
+                .padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.orange.opacity(0.08)))
             }
-            .labelsHidden()
-            .frame(maxWidth: 320)
-            Spacer()
         }
     }
 
@@ -435,6 +462,39 @@ struct CompanionTabView: View {
                             .buttonStyle(AppleGlassButtonStyle(primary: true, compact: true))
                             .disabled(companion.launchingInjector)
                         }
+                    }
+
+                    if !injConnected {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let err = companion.injectorStatus?.lastError, !err.isEmpty {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Color.orange)
+                                        .padding(.top, 1)
+                                    Text(err)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Color.orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            HStack(spacing: DS.sm) {
+                                Text("点击「一键启用热注入」将重启 Antigravity 并开启 --remote-debugging-port=9222 实时注入开关。")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer()
+                                Button("复制终端启动命令") {
+                                    store.copyRaw("open -a Antigravity --args --remote-debugging-port=9222")
+                                    store.showToast("已复制 Antigravity 调试启动命令")
+                                }
+                                .buttonStyle(AppleGlassButtonStyle(primary: false, compact: true))
+                                .fixedSize()
+                            }
+                        }
+                        .padding(.horizontal, DS.sm)
+                        .padding(.vertical, 8)
+                        .background(RoundedRectangle(cornerRadius: DS.rInner, style: .continuous).fill(Color.primary.opacity(0.04)))
                     }
 
                     VStack(spacing: DS.sm) {

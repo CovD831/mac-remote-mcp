@@ -585,6 +585,24 @@ export function updateExternalRouting(patch: Partial<ExternalRoutingConfig>): Ex
         modelId: String(patch.executorModel.modelId || ""),
       };
     }
+    if (patch.mode === "single" && !patch.singleModel && !store.routing.singleModel.modelId) {
+      const avail = buildPublicState(store).availableModels;
+      if (avail.length > 0) {
+        store.routing.singleModel = {
+          providerId: avail[0].providerId,
+          modelId: avail[0].modelId,
+        };
+      }
+    }
+    if (patch.mode === "orchestrator" && !patch.executorModel && !store.routing.executorModel.modelId) {
+      const avail = buildPublicState(store).availableModels;
+      if (avail.length > 0) {
+        store.routing.executorModel = {
+          providerId: avail[0].providerId,
+          modelId: avail[0].modelId,
+        };
+      }
+    }
     const updated = saveExternalModelsStore(store);
     return buildPublicState(updated);
   });

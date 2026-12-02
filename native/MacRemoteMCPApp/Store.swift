@@ -427,18 +427,16 @@ final class MCPStore {
 
     // MARK: - State Fetch & Equality-Guarded Sync
 
-    func refresh(force: Bool = false) {
+    func refresh(force: Bool = false, allow401Retry: Bool = true) {
         if isWindowInteracting && !force { return }
         guard let url = URL(string: "\(adminBase)/api/state") else { return }
         let req = makeAdminRequest(url: url, method: "GET", timeout: 2.5)
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             guard let self else { return }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 401 {
+            if code == 401 && allow401Retry {
                 self.invalidateTokenCache()
-                if !force {
-                    self.refresh(force: true)
-                }
+                self.refresh(force: force, allow401Retry: false)
                 return
             }
             guard let data, code == 200 else {
@@ -594,19 +592,30 @@ final class MCPStore {
         }
     }
 
-    func postJSON(_ path: String, body: [String: Any], completion: ((Bool, [String: Any]) -> Void)? = nil) {
+    func postJSON(
+        _ path: String,
+        body: [String: Any],
+        timeout: TimeInterval = 15.0,
+        retryOn401: Bool = true,
+        completion: ((Bool, [String: Any]) -> Void)? = nil
+    ) {
         guard let url = URL(string: "\(adminBase)\(path)"),
               let data = try? JSONSerialization.data(withJSONObject: body) else { return }
-        var req = makeAdminRequest(url: url, method: "POST", timeout: 15.0)
+        var req = makeAdminRequest(url: url, method: "POST", timeout: timeout)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = data
         URLSession.shared.dataTask(with: req) { [weak self] respData, resp, err in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
-            if code == 401 {
+            if code == 401 && retryOn401 {
                 self?.invalidateTokenCache()
+                self?.postJSON(path, body: body, timeout: timeout, retryOn401: false, completion: completion)
+                return
             }
             let ok = code < 300
-            let json = (respData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+            var json = (respData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+            if !ok && err == nil && json["error"] == nil {
+                json["error"] = "HTTP \(code)"
+            }
             DispatchQueue.main.async {
                 if let err {
                     completion?(false, ["error": err.localizedDescription])
@@ -616,6 +625,20 @@ final class MCPStore {
                 self?.refresh(force: true)
             }
         }.resume()
+    }
+
+    private func applyExternalModelsFromJSON(_ raw: Any?) {
+        guard let dict = raw as? [String: Any],
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let decoded = try? JSONDecoder().decode(ExternalModelsStateInfo.self, from: data) else { return }
+        setIfChanged(&companion.externalModelsState, decoded)
+    }
+
+    private func applyInjectorFromJSON(_ raw: Any?) {
+        guard let dict = raw as? [String: Any],
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let decoded = try? JSONDecoder().decode(InjectorStatusInfo.self, from: data) else { return }
+        setIfChanged(&companion.injectorStatus, decoded)
     }
 
     // MARK: - Policy & Security Actions
@@ -1247,6 +1270,7 @@ final class MCPStore {
 
     func toggleCompanionExtension(id: String, enabled: Bool) {
         postJSON("/api/extensions/toggle", body: ["id": id, "enabled": enabled]) { ok, json in
+            self.applyInjectorFromJSON(json["injector"])
             if ok {
                 let connected = ((json["injector"] as? [String: Any])?["connected"] as? Bool) ?? false
                 self.showToast(
@@ -1255,15 +1279,16 @@ final class MCPStore {
                         : (connected ? "已从 Antigravity 实时卸载" : "扩展已停用")
                 )
             } else {
-                self.showToast("切换扩展状态失败")
+                self.showToast((json["error"] as? String) ?? "切换扩展状态失败")
             }
         }
     }
 
     func launchAntigravityHotInject() {
         companion.launchingInjector = true
-        postJSON("/api/extensions/injector/launch-debug", body: [:]) { ok, json in
+        postJSON("/api/extensions/injector/launch-debug", body: [:], timeout: 30.0) { ok, json in
             self.companion.launchingInjector = false
+            self.applyInjectorFromJSON(json["status"])
             if ok {
                 self.showToast("Antigravity 实时热注入已连接，开关即刻生效")
             } else {
@@ -1274,10 +1299,11 @@ final class MCPStore {
 
     func syncAntigravityHotInject() {
         postJSON("/api/extensions/injector/sync", body: [:]) { ok, json in
+            self.applyInjectorFromJSON(json["injector"])
             if ok {
                 self.showToast("已同步最新插件状态到 Antigravity")
             } else {
-                let err = ((json["injector"] as? [String: Any])?["lastError"] as? String) ?? "未检测到 Antigravity 调试端口"
+                let err = ((json["injector"] as? [String: Any])?["lastError"] as? String) ?? (json["error"] as? String) ?? "未检测到 Antigravity 调试端口"
                 self.showToast(err)
             }
         }
@@ -1301,6 +1327,7 @@ final class MCPStore {
             "autoSync": true
         ]) { ok, json in
             self.companion.savingExternalProvider = false
+            self.applyExternalModelsFromJSON(json["externalModels"])
             if ok {
                 let synced = (json["synced"] as? Bool) ?? false
                 self.showToast(synced ? "已保存供应商并拉取模型列表" : "供应商已保存（可随时点「拉取模型」或手填模型 ID）")
@@ -1313,6 +1340,7 @@ final class MCPStore {
 
     func syncExternalProvider(id: String) {
         postJSON("/api/external-models/provider/sync", body: ["id": id]) { ok, json in
+            self.applyExternalModelsFromJSON(json["externalModels"])
             if ok {
                 let count = (json["models"] as? [Any])?.count ?? 0
                 self.showToast("已同步 \(count) 个可用模型")
@@ -1323,8 +1351,13 @@ final class MCPStore {
     }
 
     func deleteExternalProvider(id: String) {
-        postJSON("/api/external-models/provider/delete", body: ["id": id]) { ok, _ in
-            if ok { self.showToast("已移除该外部供应商") }
+        postJSON("/api/external-models/provider/delete", body: ["id": id]) { ok, json in
+            self.applyExternalModelsFromJSON(json["externalModels"])
+            if ok {
+                self.showToast("已移除该外部供应商")
+            } else {
+                self.showToast((json["error"] as? String) ?? "移除外部供应商失败")
+            }
         }
     }
 
@@ -1339,8 +1372,13 @@ final class MCPStore {
         if let s = single { body["singleModel"] = ["providerId": s.providerId, "modelId": s.modelId] }
         if let p = planner { body["plannerModel"] = ["providerId": p.providerId, "modelId": p.modelId] }
         if let e = executor { body["executorModel"] = ["providerId": e.providerId, "modelId": e.modelId] }
-        postJSON("/api/external-models/routing", body: body) { ok, _ in
-            if ok { self.showToast("外脑模型路由已更新并同步至 Antigravity") }
+        postJSON("/api/external-models/routing", body: body) { ok, json in
+            if ok {
+                self.applyExternalModelsFromJSON(json["externalModels"])
+                self.showToast("外脑模型路由已更新并同步至 Antigravity")
+            } else {
+                self.showToast((json["error"] as? String) ?? "切换外脑模型失败，请检查后台服务状态")
+            }
         }
     }
 

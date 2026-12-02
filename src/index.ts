@@ -12,6 +12,8 @@ import {
   writeAdminToken,
 } from "./config.js";
 import { createAdminApp } from "./admin.js";
+import { startInjectorAutoSyncLoop } from "./antigravity-injector.js";
+import { startLocalMagpieAutoSyncLoop } from "./external-models.js";
 import { createMcpServer } from "./mcp-server.js";
 import { AuthenticatedRequest, createOAuthRouter, OAuthStore } from "./oauth.js";
 import { getTempMedia } from "./temp-media.js";
@@ -123,6 +125,23 @@ export function createPublicApp(config: ServerConfig, store: OAuthStore): Expres
   return app;
 }
 
+function listenExpress(app: Express, port: number, host: string): Promise<http.Server> {
+  return new Promise<http.Server>((resolve, reject) => {
+    const srv = http.createServer(app);
+    const onError = (err: Error) => {
+      srv.removeListener("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      srv.removeListener("error", onError);
+      resolve(srv);
+    };
+    srv.once("error", onError);
+    srv.once("listening", onListening);
+    srv.listen(port, host);
+  });
+}
+
 export async function startServers(overrides?: {
   mcpPort?: number;
   adminPort?: number;
@@ -146,20 +165,19 @@ export async function startServers(overrides?: {
   const store = new OAuthStore(config);
   const adminToken = crypto.randomBytes(32).toString("hex");
   const companionToken = crypto.randomBytes(24).toString("hex");
-  writeAdminToken(adminToken);
 
   const publicApp = createPublicApp(config, store);
   const adminApp = createAdminApp(config, store, { adminToken, companionToken });
 
-  const mcpServerHttp = await new Promise<http.Server>((resolve, reject) => {
-    const srv = publicApp.listen(config.mcpPort, "127.0.0.1", () => resolve(srv));
-    srv.on("error", reject);
-  });
+  const mcpServerHttp = await listenExpress(publicApp, config.mcpPort, "127.0.0.1");
 
-  const adminServerHttp = await new Promise<http.Server>((resolve, reject) => {
-    const srv = adminApp.listen(config.adminPort, "127.0.0.1", () => resolve(srv));
-    srv.on("error", reject);
-  });
+  let adminServerHttp: http.Server;
+  try {
+    adminServerHttp = await listenExpress(adminApp, config.adminPort, "127.0.0.1");
+  } catch (err) {
+    await new Promise<void>((res) => mcpServerHttp.close(() => res()));
+    throw err;
+  }
 
   const mcpAddr = mcpServerHttp.address();
   const adminAddr = adminServerHttp.address();
@@ -167,6 +185,10 @@ export async function startServers(overrides?: {
   const actualAdminPort =
     typeof adminAddr === "object" && adminAddr ? adminAddr.port : config.adminPort;
   setActiveAdminPort(actualAdminPort);
+  // Write admin.token only after both sockets are bound so a failing instance never clobbers the live token.
+  writeAdminToken(adminToken);
+  startInjectorAutoSyncLoop(actualAdminPort, companionToken);
+  startLocalMagpieAutoSyncLoop();
 
   if (!overrides?.quiet) {
     const tunnel = loadTunnelConfig();
@@ -214,8 +236,19 @@ const isEntrypoint =
   Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isEntrypoint) {
-  startServers().catch((err) => {
-    console.error("Failed to start mac-remote-mcp:", err);
-    process.exit(1);
-  });
+  startServers()
+    .then((handle) => {
+      let closing = false;
+      const shutdown = () => {
+        if (closing) return;
+        closing = true;
+        handle.close().finally(() => process.exit(0));
+      };
+      process.once("SIGTERM", shutdown);
+      process.once("SIGINT", shutdown);
+    })
+    .catch((err) => {
+      console.error("Failed to start mac-remote-mcp:", err);
+      process.exit(1);
+    });
 }

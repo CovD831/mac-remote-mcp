@@ -6,6 +6,7 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import express, { Express, NextFunction, Request, Response } from "express";
 import {
+  getActiveAdminPort,
   getDataDir,
   loadPolicy,
   loadTunnelConfig,
@@ -13,7 +14,6 @@ import {
   readAudit,
   saveTunnelConfig,
   updatePolicy,
-  writeAdminToken,
 } from "./config.js";
 import { OAuthStore } from "./oauth.js";
 import { runHelper } from "./tools/macos.js";
@@ -56,14 +56,12 @@ import { listCompanionExtensions, toggleCompanionExtension } from "./extensions-
 import {
   getInjectorStatus,
   launchAntigravityWithDebugPort,
-  startInjectorAutoSyncLoop,
   syncInjectedPlugins,
 } from "./antigravity-injector.js";
 import {
   deleteExternalProvider,
   ExternalProviderKind,
   getExternalModelsPublicState,
-  startLocalMagpieAutoSyncLoop,
   syncExternalProviderModels,
   updateExternalRouting,
   upsertExternalProvider,
@@ -208,9 +206,6 @@ export function createAdminApp(
 ): Express {
   const adminToken = tokens?.adminToken || crypto.randomBytes(32).toString("hex");
   const companionToken = tokens?.companionToken || crypto.randomBytes(24).toString("hex");
-  if (!tokens?.adminToken) {
-    writeAdminToken(adminToken);
-  }
 
   const app = express();
   app.use(express.json({ limit: "256kb" }));
@@ -939,7 +934,7 @@ ${progArgsXml}
     }
     const injector = process.env.NODE_ENV === "test"
       ? getInjectorStatus()
-      : await syncInjectedPlugins(config.adminPort, companionToken);
+      : await syncInjectedPlugins(getActiveAdminPort() || config.adminPort, companionToken);
     res.json({ ...out, injector });
   });
 
@@ -948,12 +943,12 @@ ${progArgsXml}
   });
 
   app.post("/api/extensions/injector/sync", async (_req: Request, res: Response) => {
-    const injector = await syncInjectedPlugins(config.adminPort, companionToken);
+    const injector = await syncInjectedPlugins(getActiveAdminPort() || config.adminPort, companionToken);
     res.json({ ok: injector.connected, injector });
   });
 
   app.post("/api/extensions/injector/launch-debug", async (_req: Request, res: Response) => {
-    const result = await launchAntigravityWithDebugPort(config.adminPort, 9222, companionToken);
+    const result = await launchAntigravityWithDebugPort(getActiveAdminPort() || config.adminPort, 9222, companionToken);
     res.status(result.ok ? 200 : 500).json(result);
   });
 
@@ -1042,7 +1037,7 @@ ${progArgsXml}
       syncResult = await syncExternalProviderModels(saved.provider.id);
     }
     if (process.env.NODE_ENV !== "test") {
-      void syncInjectedPlugins(config.adminPort, companionToken);
+      void syncInjectedPlugins(getActiveAdminPort() || config.adminPort, companionToken);
     }
     res.json({
       ok: true,
@@ -1060,7 +1055,7 @@ ${progArgsXml}
     }
     const out = deleteExternalProvider(id);
     if (process.env.NODE_ENV !== "test") {
-      void syncInjectedPlugins(config.adminPort, companionToken);
+      void syncInjectedPlugins(getActiveAdminPort() || config.adminPort, companionToken);
     }
     res.json({ ok: out.ok, externalModels: out.state });
   });
@@ -1073,7 +1068,7 @@ ${progArgsXml}
     }
     const out = await syncExternalProviderModels(id);
     if (process.env.NODE_ENV !== "test") {
-      void syncInjectedPlugins(config.adminPort, companionToken);
+      void syncInjectedPlugins(getActiveAdminPort() || config.adminPort, companionToken);
     }
     res.status(out.ok ? 200 : 500).json({
       ok: out.ok,
@@ -1100,13 +1095,10 @@ ${progArgsXml}
         : {}),
     });
     if (process.env.NODE_ENV !== "test") {
-      void syncInjectedPlugins(config.adminPort, companionToken);
+      void syncInjectedPlugins(getActiveAdminPort() || config.adminPort, companionToken);
     }
     res.json({ ok: true, externalModels: state });
   });
-
-  startInjectorAutoSyncLoop(config.adminPort, companionToken);
-  startLocalMagpieAutoSyncLoop();
 
   app.post("/api/queue/notify-config", (req: Request, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;

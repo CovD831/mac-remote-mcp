@@ -23,6 +23,7 @@ let tmpPluginsDir = "";
 let prevDataDirEnv: string | undefined;
 let prevPluginsDirEnv: string | undefined;
 let mcpBase = "";
+let mcpPort = 0;
 let adminBase = "";
 let adminPort = 0;
 let adminToken = "";
@@ -130,6 +131,7 @@ describe("mac-remote-mcp E2E", () => {
     const srv = await startServers({ mcpPort: 0, adminPort: 0, quiet: true });
     stopServers = srv.close;
     mcpBase = `http://127.0.0.1:${srv.mcpPort}`;
+    mcpPort = srv.mcpPort;
     adminBase = `http://127.0.0.1:${srv.adminPort}`;
     adminPort = srv.adminPort;
     adminToken = srv.adminToken;
@@ -1295,5 +1297,56 @@ describe("mac-remote-mcp E2E", () => {
     );
     assert.equal(lockOut, "acquired");
     assert.equal(fs.existsSync(staleLock), false);
+  });
+
+  it("15. Conflicting startServers rejects EADDRINUSE without clobbering admin.token, and routing mode=single auto-selects first model", async () => {
+    const tokenPath = path.join(tmpDataDir, "admin.token");
+    const beforeToken = fs.readFileSync(tokenPath, "utf8").trim();
+    assert.equal(beforeToken, adminToken);
+
+    await assert.rejects(
+      () => startServers({ mcpPort, adminPort, quiet: true }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === "EADDRINUSE"
+    );
+    await assert.rejects(
+      () => startServers({ mcpPort: 0, adminPort, quiet: true }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === "EADDRINUSE"
+    );
+
+    const afterToken = fs.readFileSync(tokenPath, "utf8").trim();
+    assert.equal(afterToken, beforeToken, "Conflicting startup must never overwrite live admin.token");
+
+    const stateRes = await adminFetch("/api/state");
+    assert.equal(stateRes.status, 200);
+
+    // Ensure mode=single auto-populates singleModel from availableModels when previously empty
+    const singleRes = await adminFetch("/api/external-models/routing", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "single" }),
+    });
+    assert.equal(singleRes.status, 200);
+    const singleJson = (await singleRes.json()) as {
+      ok: boolean;
+      externalModels: {
+        routing: { mode: string; singleModel: { providerId: string; modelId: string } };
+      };
+    };
+    assert.equal(singleJson.ok, true);
+    assert.equal(singleJson.externalModels.routing.mode, "single");
+    assert.ok(singleJson.externalModels.routing.singleModel.providerId.length > 0);
+    assert.ok(singleJson.externalModels.routing.singleModel.modelId.length > 0);
+
+    const offRes = await adminFetch("/api/external-models/routing", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "off" }),
+    });
+    assert.equal(offRes.status, 200);
+    const offJson = (await offRes.json()) as {
+      ok: boolean;
+      externalModels: { routing: { mode: string } };
+    };
+    assert.equal(offJson.externalModels.routing.mode, "off");
   });
 });

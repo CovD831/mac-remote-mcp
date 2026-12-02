@@ -49,6 +49,7 @@ const CANDIDATE_PORTS = [
   Number(process.env.ANTIGRAVITY_CDP_PORT) || 0,
   9222,
   9223,
+  9229,
   9333,
 ].filter((p, idx, arr) => p > 0 && arr.indexOf(p) === idx);
 
@@ -68,12 +69,105 @@ export function getInjectorStatus(): InjectorStatus {
   return { ...lastStatus };
 }
 
-interface CdpTarget {
+export interface CdpTarget {
   id: string;
   title: string;
   type: string;
   url: string;
   webSocketDebuggerUrl?: string;
+}
+
+export interface CdpVersionInfo {
+  Browser?: string;
+  "User-Agent"?: string;
+}
+
+const APP_SHELL_PROTOCOLS = new Set(["app:", "vscode-file:", "file:", "plugin:", "agy-mcp-app:"]);
+
+export function isAntigravityVersionInfo(info?: CdpVersionInfo | null): boolean {
+  if (!info) return true;
+  const combined = `${info.Browser || ""} ${info["User-Agent"] || ""}`.trim();
+  if (!combined) return true;
+  if (/\b(Edg|EdgA|EdgiOS|OPR|Opera|Vivaldi|Brave|Firefox|SamsungBrowser|YaBrowser)\//i.test(combined)) {
+    return false;
+  }
+  return true;
+}
+
+export function isAntigravityCdpTarget(t: CdpTarget): boolean {
+  if (!t || t.type !== "page" || !t.webSocketDebuggerUrl || !t.url) return false;
+  if (/^(devtools|about|chrome|edge|chrome-extension|moz-extension|data|blob):/i.test(t.url)) {
+    return false;
+  }
+  try {
+    const u = new URL(t.url);
+    if (APP_SHELL_PROTOCOLS.has(u.protocol)) {
+      return true;
+    }
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]";
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export async function getListeningPidsForPort(port: number): Promise<number[]> {
+  if (process.platform !== "darwin" || !Number.isInteger(port) || port <= 0) return [];
+  try {
+    const { stdout } = await execFileAsync(
+      "/usr/sbin/lsof",
+      ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-F", "p"],
+      { timeout: 1500 }
+    );
+    const pids = new Set<number>();
+    for (const raw of stdout.split(/\r?\n/)) {
+      if (raw.startsWith("p")) {
+        const pid = Number(raw.slice(1).trim());
+        if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+      }
+    }
+    return Array.from(pids);
+  } catch {
+    return [];
+  }
+}
+
+export async function isPortOwnedByAntigravity(port: number): Promise<boolean> {
+  const pids = await getListeningPidsForPort(port);
+  if (pids.length === 0) return false;
+  try {
+    const { stdout } = await execFileAsync(
+      "/bin/ps",
+      ["-p", pids.join(","), "-o", "comm="],
+      { timeout: 1500 }
+    );
+    for (const raw of stdout.split(/\r?\n/)) {
+      const comm = raw.trim();
+      if (!comm) continue;
+      if (
+        /\/Antigravity\.app\/Contents\/MacOS\/Antigravity/i.test(comm) ||
+        path.basename(comm) === "Antigravity"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export async function pickAvailableDebugPort(preferredPort = 9222): Promise<number> {
+  const candidates = [preferredPort, 9223, 9229, 9333].filter(
+    (p, idx, arr) => Number.isInteger(p) && p > 0 && arr.indexOf(p) === idx
+  );
+  for (const p of candidates) {
+    const pids = await getListeningPidsForPort(p);
+    if (pids.length === 0) return p;
+  }
+  return preferredPort;
 }
 
 async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 1200): Promise<T | null> {
@@ -90,16 +184,20 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 1200): Promise<T
   }
 }
 
-async function discoverAntigravityTargets(): Promise<{ port: number; targets: CdpTarget[] } | null> {
-  for (const port of CANDIDATE_PORTS) {
+export async function discoverAntigravityTargets(
+  ports: number[] = CANDIDATE_PORTS
+): Promise<{ port: number; targets: CdpTarget[] } | null> {
+  const skipOsPidCheck = process.env.NODE_ENV === "test";
+  for (const port of ports) {
+    if (!skipOsPidCheck && process.platform === "darwin") {
+      if (!(await isPortOwnedByAntigravity(port))) continue;
+    }
+    const ver = await fetchJsonWithTimeout<CdpVersionInfo>(`http://127.0.0.1:${port}/json/version`, 800);
+    if (ver && !isAntigravityVersionInfo(ver)) continue;
+
     const list = await fetchJsonWithTimeout<CdpTarget[]>(`http://127.0.0.1:${port}/json/list`, 900);
     if (Array.isArray(list) && list.length > 0) {
-      const pages = list.filter(
-        (t) =>
-          t.type === "page" &&
-          Boolean(t.webSocketDebuggerUrl) &&
-          !/^devtools:\/\//i.test(t.url)
-      );
+      const pages = list.filter((t) => isAntigravityCdpTarget(t));
       if (pages.length > 0) {
         return { port, targets: pages };
       }
@@ -888,6 +986,27 @@ export async function syncInjectedPlugins(
   return getInjectorStatus();
 }
 
+export async function findAntigravityMainPids(): Promise<number[]> {
+  try {
+    const { stdout } = await execFileAsync("/bin/ps", ["-axo", "pid=,comm="], { timeout: 2500 });
+    const pids: number[] = [];
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const m = line.match(/^(\d+)\s+(.+)$/);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const comm = m[2].trim();
+      if (Number.isInteger(pid) && pid > 0 && comm.endsWith("/Antigravity.app/Contents/MacOS/Antigravity")) {
+        pids.push(pid);
+      }
+    }
+    return pids;
+  } catch {
+    return [];
+  }
+}
+
 export async function launchAntigravityWithDebugPort(
   adminPort = 3848,
   debugPort = 9222,
@@ -902,22 +1021,62 @@ export async function launchAntigravityWithDebugPort(
       return { ok: true, status: st };
     }
 
-    try {
-      await execFileAsync("/usr/bin/osascript", ["-e", 'quit app "Antigravity"'], { timeout: 6000 });
-    } catch {
-      // app may not be running
+    let mainPids = await findAntigravityMainPids();
+    if (mainPids.length > 0) {
+      try {
+        await execFileAsync("/usr/bin/osascript", ["-e", 'quit app "Antigravity"'], { timeout: 3000 });
+      } catch {
+        // AppleEvents Automation TCC may deny osascript; fall back to SIGTERM after brief poll
+      }
+
+      for (let i = 0; i < 5; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        mainPids = await findAntigravityMainPids();
+        if (mainPids.length === 0) break;
+      }
+
+      if (mainPids.length > 0) {
+        for (const pid of mainPids) {
+          try {
+            process.kill(pid, "SIGTERM");
+          } catch {
+            // process may have exited already
+          }
+        }
+        for (let i = 0; i < 10; i++) {
+          await new Promise((r) => setTimeout(r, 500));
+          mainPids = await findAntigravityMainPids();
+          if (mainPids.length === 0) break;
+        }
+      }
+
+      if (mainPids.length > 0) {
+        const errMsg =
+          "无法自动退出当前 Antigravity 实例，请手动 ⌘Q 退出 Antigravity 后再点击「一键启用热注入」，或复制终端命令手动启动";
+        lastStatus = {
+          ...lastStatus,
+          connected: false,
+          lastSyncAt: new Date().toISOString(),
+          lastError: errMsg,
+        };
+        return { ok: false, status: getInjectorStatus(), error: errMsg };
+      }
     }
-    await new Promise((r) => setTimeout(r, 1200));
+
+    const targetPort = await pickAvailableDebugPort(debugPort);
 
     await execFileAsync(
       "/usr/bin/open",
-      ["-a", "Antigravity", "--args", `--remote-debugging-port=${debugPort}`],
+      ["-a", "Antigravity", "--args", `--remote-debugging-port=${targetPort}`],
       { timeout: 10000 }
     );
 
-    for (let i = 0; i < 16; i++) {
+    const searchPorts = [targetPort, ...CANDIDATE_PORTS].filter(
+      (p, idx, arr) => p > 0 && arr.indexOf(p) === idx
+    );
+    for (let i = 0; i < 24; i++) {
       await new Promise((r) => setTimeout(r, 500));
-      const found = await discoverAntigravityTargets();
+      const found = await discoverAntigravityTargets(searchPorts);
       if (found) {
         const st = await syncInjectedPlugins(adminPort, effectiveToken);
         return { ok: true, status: st };
@@ -925,13 +1084,32 @@ export async function launchAntigravityWithDebugPort(
     }
 
     const st = await syncInjectedPlugins(adminPort, effectiveToken);
+    if (!st.connected) {
+      const errMsg = `Antigravity 已重启，但 12 秒内未探测到调试端口 ${targetPort}，请等待窗口完全加载后点击「立即同步」或使用终端命令启动`;
+      lastStatus = {
+        ...st,
+        connected: false,
+        lastSyncAt: new Date().toISOString(),
+        lastError: errMsg,
+      };
+      return {
+        ok: false,
+        status: getInjectorStatus(),
+        error: errMsg,
+      };
+    }
     return {
-      ok: st.connected,
+      ok: true,
       status: st,
-      ...(st.connected ? {} : { error: "Antigravity 已重启，但尚未探测到调试端口，请稍候点击同步" }),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    lastStatus = {
+      ...lastStatus,
+      connected: false,
+      lastSyncAt: new Date().toISOString(),
+      lastError: msg,
+    };
     return { ok: false, status: getInjectorStatus(), error: msg };
   }
 }
