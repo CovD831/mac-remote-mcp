@@ -231,7 +231,7 @@ step "5/5 健康检查、权限探测与连接信息汇总"
 
 READY="false"
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if curl -fsS "http://127.0.0.1:${ADMIN_PORT}/api/state" >/dev/null 2>&1; then
+  if curl -fsS "http://127.0.0.1:${ADMIN_PORT}/api/health" >/dev/null 2>&1; then
     READY="true"
     break
   fi

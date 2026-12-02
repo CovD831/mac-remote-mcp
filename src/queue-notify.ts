@@ -1,27 +1,32 @@
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
-import crypto from "node:crypto";
 import { ensureDataDir, getDataDir } from "./config.js";
+import { atomicWriteJsonSync, withFileLockSync } from "./file-lock.js";
+import { getSecret, setSecret } from "./keychain.js";
+
+const SMTP_SECRET_ACCOUNT = "smtp-password";
 
 export interface QueueNotifyConfig {
   enabled: boolean;
-  /** Sender email address (supports Gmail, QQ, 163, 126, Foxmail, Aliyun, or custom SMTP) */
+  /** Sender email address (supports Gmail, QQ, 163, 126, Foxmail, Aliyun, Outlook, iCloud, or custom SMTP) */
   senderEmail: string;
-  /** SMTP auth code / app password */
+  /** SMTP auth code / app password (stored in macOS Keychain; never persisted plaintext on disk) */
   senderPassword: string;
   /** Optional explicit recipient Gmail; when empty, auto-detected from local Google Drive or falls back to senderEmail (if Gmail) */
   recipientEmail: string;
   /** Optional custom SMTP host; when empty, auto-inferred from senderEmail domain */
   smtpHost: string;
-  /** SMTP TLS port (default 465) */
+  /** SMTP TLS/STARTTLS port (default 465; 587 uses STARTTLS) */
   smtpPort: number;
   subjectTag: string;
   updatedAt: string;
   lastTestStatus: "ok" | "error" | "";
   lastTestAt: string;
   lastTestMessage: string;
+  passwordInKeychain?: boolean;
   /** Legacy compatibility fields */
   gmailUser: string;
   gmailAppPassword: string;
@@ -46,6 +51,11 @@ const KNOWN_SMTP_DOMAINS: Record<string, SmtpInference> = {
   "aliyun.com": { host: "smtp.aliyun.com", port: 465, provider: "阿里邮箱" },
   "feishu.cn": { host: "smtp.feishu.cn", port: 465, provider: "飞书邮箱" },
   "larksuite.com": { host: "smtp.larksuite.com", port: 465, provider: "Lark Mail" },
+  "outlook.com": { host: "smtp.office365.com", port: 587, provider: "Outlook / Office 365" },
+  "hotmail.com": { host: "smtp.office365.com", port: 587, provider: "Outlook / Office 365" },
+  "live.com": { host: "smtp.office365.com", port: 587, provider: "Outlook / Office 365" },
+  "icloud.com": { host: "smtp.mail.me.com", port: 587, provider: "iCloud Mail" },
+  "me.com": { host: "smtp.mail.me.com", port: 587, provider: "iCloud Mail" },
 };
 
 export function inferSmtpServer(email: string): SmtpInference {
@@ -81,9 +91,8 @@ function getNotifyConfigPath(): string {
   return path.join(getDataDir(), "notify.json");
 }
 
-export function loadQueueNotifyConfig(): QueueNotifyConfig {
-  const p = getNotifyConfigPath();
-  const empty: QueueNotifyConfig = {
+function createEmptyNotifyConfig(): QueueNotifyConfig {
+  return {
     enabled: false,
     senderEmail: "",
     senderPassword: "",
@@ -95,34 +104,40 @@ export function loadQueueNotifyConfig(): QueueNotifyConfig {
     lastTestStatus: "",
     lastTestAt: "",
     lastTestMessage: "",
+    passwordInKeychain: false,
     gmailUser: "",
     gmailAppPassword: "",
   };
-  if (!fs.existsSync(p)) return empty;
-  try {
-    const raw = JSON.parse(fs.readFileSync(p, "utf8")) as Partial<QueueNotifyConfig>;
-    const senderEmail =
-      (typeof raw.senderEmail === "string" && raw.senderEmail.trim()) ||
-      (typeof raw.gmailUser === "string" && raw.gmailUser.trim()) ||
-      "";
-    const senderPassword =
-      (typeof raw.senderPassword === "string" && raw.senderPassword.replace(/\s+/g, "")) ||
-      (typeof raw.gmailAppPassword === "string" && raw.gmailAppPassword.replace(/\s+/g, "")) ||
-      "";
-    const recipientEmail = typeof raw.recipientEmail === "string" ? raw.recipientEmail.trim() : "";
-    const smtpHost = typeof raw.smtpHost === "string" ? raw.smtpHost.trim() : "";
-    const smtpPort =
-      typeof raw.smtpPort === "number" && Number.isFinite(raw.smtpPort) && raw.smtpPort > 0
-        ? Math.floor(raw.smtpPort)
-        : 465;
-    const subjectTag =
-      typeof raw.subjectTag === "string" && raw.subjectTag.trim()
-        ? raw.subjectTag.trim()
-        : "[MCP-QUEUE]";
-    return {
+}
+
+function parseNotifyDiskJson(raw: Partial<QueueNotifyConfig>): {
+  config: QueueNotifyConfig;
+  legacyPlaintextPassword: string;
+} {
+  const senderEmail =
+    (typeof raw.senderEmail === "string" && raw.senderEmail.trim()) ||
+    (typeof raw.gmailUser === "string" && raw.gmailUser.trim()) ||
+    "";
+  const legacyPlaintextPassword =
+    (typeof raw.senderPassword === "string" && raw.senderPassword.replace(/\s+/g, "")) ||
+    (typeof raw.gmailAppPassword === "string" && raw.gmailAppPassword.replace(/\s+/g, "")) ||
+    "";
+  const recipientEmail = typeof raw.recipientEmail === "string" ? raw.recipientEmail.trim() : "";
+  const smtpHost = typeof raw.smtpHost === "string" ? raw.smtpHost.trim() : "";
+  const smtpPort =
+    typeof raw.smtpPort === "number" && Number.isFinite(raw.smtpPort) && raw.smtpPort > 0
+      ? Math.floor(raw.smtpPort)
+      : 465;
+  const subjectTag =
+    typeof raw.subjectTag === "string" && raw.subjectTag.trim()
+      ? raw.subjectTag.trim()
+      : "[MCP-QUEUE]";
+
+  return {
+    config: {
       enabled: Boolean(raw.enabled),
       senderEmail,
-      senderPassword,
+      senderPassword: "",
       recipientEmail,
       smtpHost,
       smtpPort,
@@ -132,12 +147,58 @@ export function loadQueueNotifyConfig(): QueueNotifyConfig {
         raw.lastTestStatus === "ok" || raw.lastTestStatus === "error" ? raw.lastTestStatus : "",
       lastTestAt: typeof raw.lastTestAt === "string" ? raw.lastTestAt : "",
       lastTestMessage: typeof raw.lastTestMessage === "string" ? raw.lastTestMessage : "",
+      passwordInKeychain: Boolean(raw.passwordInKeychain),
       gmailUser: senderEmail,
-      gmailAppPassword: senderPassword,
-    };
-  } catch {
-    return empty;
+      gmailAppPassword: "",
+    },
+    legacyPlaintextPassword,
+  };
+}
+
+function readNotifyConfigDiskUnlocked(): {
+  config: QueueNotifyConfig;
+  legacyPlaintextPassword: string;
+} {
+  const p = getNotifyConfigPath();
+  if (!fs.existsSync(p)) {
+    return { config: createEmptyNotifyConfig(), legacyPlaintextPassword: "" };
   }
+  try {
+    const raw = JSON.parse(fs.readFileSync(p, "utf8")) as Partial<QueueNotifyConfig>;
+    return parseNotifyDiskJson(raw);
+  } catch {
+    return { config: createEmptyNotifyConfig(), legacyPlaintextPassword: "" };
+  }
+}
+
+export function loadQueueNotifyConfig(): QueueNotifyConfig {
+  const p = getNotifyConfigPath();
+  const initial = readNotifyConfigDiskUnlocked();
+  if (initial.legacyPlaintextPassword) {
+    withFileLockSync(p, () => {
+      const latest = readNotifyConfigDiskUnlocked();
+      if (latest.legacyPlaintextPassword) {
+        setSecret(SMTP_SECRET_ACCOUNT, latest.legacyPlaintextPassword);
+        const sanitized: QueueNotifyConfig = {
+          ...latest.config,
+          senderPassword: "",
+          gmailAppPassword: "",
+          passwordInKeychain: true,
+        };
+        ensureDataDir();
+        atomicWriteJsonSync(p, sanitized, 0o600);
+      }
+    });
+  }
+
+  const current = readNotifyConfigDiskUnlocked().config;
+  const keychainPass = getSecret(SMTP_SECRET_ACCOUNT);
+  return {
+    ...current,
+    senderPassword: keychainPass,
+    gmailAppPassword: keychainPass,
+    passwordInKeychain: Boolean(keychainPass) || Boolean(current.passwordInKeychain),
+  };
 }
 
 export function getEffectiveNotifyParams(cfg: QueueNotifyConfig): {
@@ -174,56 +235,75 @@ export function getEffectiveNotifyParams(cfg: QueueNotifyConfig): {
 
 export function saveQueueNotifyConfig(patch: Partial<QueueNotifyConfig>): QueueNotifyConfig {
   ensureDataDir();
-  const current = loadQueueNotifyConfig();
-  const nextSender =
-    typeof patch.senderEmail === "string"
-      ? patch.senderEmail.trim()
-      : typeof patch.gmailUser === "string"
-        ? patch.gmailUser.trim()
-        : current.senderEmail;
-  const rawPass =
-    typeof patch.senderPassword === "string" && patch.senderPassword.trim()
-      ? patch.senderPassword.replace(/\s+/g, "")
-      : typeof patch.gmailAppPassword === "string" && patch.gmailAppPassword.trim()
-        ? patch.gmailAppPassword.replace(/\s+/g, "")
-        : current.senderPassword;
-  const nextRecipient =
-    typeof patch.recipientEmail === "string"
-      ? patch.recipientEmail.trim()
-      : current.recipientEmail;
-  const nextHost =
-    typeof patch.smtpHost === "string" ? patch.smtpHost.trim() : current.smtpHost;
-  const nextPort =
-    typeof patch.smtpPort === "number" && Number.isFinite(patch.smtpPort) && patch.smtpPort > 0
-      ? Math.floor(patch.smtpPort)
-      : current.smtpPort || 465;
-
-  const next: QueueNotifyConfig = {
-    enabled: typeof patch.enabled === "boolean" ? patch.enabled : current.enabled,
-    senderEmail: nextSender,
-    senderPassword: rawPass,
-    recipientEmail: nextRecipient,
-    smtpHost: nextHost,
-    smtpPort: nextPort,
-    subjectTag:
-      typeof patch.subjectTag === "string" && patch.subjectTag.trim()
-        ? patch.subjectTag.trim()
-        : current.subjectTag || "[MCP-QUEUE]",
-    updatedAt: new Date().toISOString(),
-    lastTestStatus:
-      patch.lastTestStatus !== undefined ? patch.lastTestStatus : current.lastTestStatus,
-    lastTestAt: patch.lastTestAt !== undefined ? patch.lastTestAt : current.lastTestAt,
-    lastTestMessage:
-      patch.lastTestMessage !== undefined ? patch.lastTestMessage : current.lastTestMessage,
-    // Keep legacy fields mirrored for backward compatibility
-    gmailUser: nextSender,
-    gmailAppPassword: rawPass,
-  };
   const p = getNotifyConfigPath();
-  const tmp = `${p}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(tmp, p);
-  return next;
+  return withFileLockSync(p, () => {
+    const disk = readNotifyConfigDiskUnlocked();
+    if (disk.legacyPlaintextPassword) {
+      setSecret(SMTP_SECRET_ACCOUNT, disk.legacyPlaintextPassword);
+    }
+    const current = disk.config;
+    const existingPass = getSecret(SMTP_SECRET_ACCOUNT);
+
+    const nextSender =
+      typeof patch.senderEmail === "string"
+        ? patch.senderEmail.trim()
+        : typeof patch.gmailUser === "string"
+          ? patch.gmailUser.trim()
+          : current.senderEmail;
+
+    const suppliedPass =
+      typeof patch.senderPassword === "string" && patch.senderPassword.trim()
+        ? patch.senderPassword.replace(/\s+/g, "")
+        : typeof patch.gmailAppPassword === "string" && patch.gmailAppPassword.trim()
+          ? patch.gmailAppPassword.replace(/\s+/g, "")
+          : "";
+
+    let effectivePass = existingPass;
+    if (suppliedPass) {
+      setSecret(SMTP_SECRET_ACCOUNT, suppliedPass);
+      effectivePass = suppliedPass;
+    }
+
+    const nextRecipient =
+      typeof patch.recipientEmail === "string"
+        ? patch.recipientEmail.trim()
+        : current.recipientEmail;
+    const nextHost =
+      typeof patch.smtpHost === "string" ? patch.smtpHost.trim() : current.smtpHost;
+    const nextPort =
+      typeof patch.smtpPort === "number" && Number.isFinite(patch.smtpPort) && patch.smtpPort > 0
+        ? Math.floor(patch.smtpPort)
+        : current.smtpPort || 465;
+
+    const diskPayload: QueueNotifyConfig = {
+      enabled: typeof patch.enabled === "boolean" ? patch.enabled : current.enabled,
+      senderEmail: nextSender,
+      senderPassword: "",
+      recipientEmail: nextRecipient,
+      smtpHost: nextHost,
+      smtpPort: nextPort,
+      subjectTag:
+        typeof patch.subjectTag === "string" && patch.subjectTag.trim()
+          ? patch.subjectTag.trim()
+          : current.subjectTag || "[MCP-QUEUE]",
+      updatedAt: new Date().toISOString(),
+      lastTestStatus:
+        patch.lastTestStatus !== undefined ? patch.lastTestStatus : current.lastTestStatus,
+      lastTestAt: patch.lastTestAt !== undefined ? patch.lastTestAt : current.lastTestAt,
+      lastTestMessage:
+        patch.lastTestMessage !== undefined ? patch.lastTestMessage : current.lastTestMessage,
+      passwordInKeychain: Boolean(effectivePass),
+      gmailUser: nextSender,
+      gmailAppPassword: "",
+    };
+
+    atomicWriteJsonSync(p, diskPayload, 0o600);
+    return {
+      ...diskPayload,
+      senderPassword: effectivePass,
+      gmailAppPassword: effectivePass,
+    };
+  });
 }
 
 export function recordQueueNotifyTestResult(ok: boolean, message: string): QueueNotifyConfig {
@@ -235,8 +315,21 @@ export function recordQueueNotifyTestResult(ok: boolean, message: string): Queue
 }
 
 /**
- * Pure Node.js TLS SMTP client (cross-platform: macOS / Windows / Linux, zero external deps).
- * Supports Gmail, QQ Mail, 163, 126, Foxmail, Aliyun, Feishu, and custom implicit-TLS SMTP servers (port 465).
+ * Applies RFC 5321 §4.5.2 dot-stuffing and CRLF line normalization to an SMTP message body.
+ */
+export function dotStuffSmtpBody(body: string): string {
+  return body
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((line) => (line.startsWith(".") ? `.${line}` : line))
+    .join("\r\n");
+}
+
+/**
+ * Pure Node.js TLS/STARTTLS SMTP client (cross-platform, zero external deps).
+ * Supports Gmail, QQ, 163, 126, Foxmail, Aliyun, Feishu, Outlook/Office365 (587 STARTTLS),
+ * iCloud (587 STARTTLS), and custom implicit-TLS (465) or STARTTLS (587) SMTP servers.
  */
 export async function sendSmtpTrigger(opts: {
   senderEmail?: string;
@@ -257,6 +350,9 @@ export async function sendSmtpTrigger(opts: {
   const host = (opts.smtpHost || inferred.host || "").trim();
   const port = opts.smtpPort || inferred.port || 465;
 
+  if (/[\r\n]/.test(user) || /[\r\n]/.test(to)) {
+    throw new Error("邮箱地址不能包含换行符");
+  }
   if (!user || !pass) {
     throw new Error("发件邮箱或 SMTP 授权码未配置");
   }
@@ -274,21 +370,34 @@ export async function sendSmtpTrigger(opts: {
     return;
   }
 
-  return new Promise((resolve, reject) => {
-    const socket = tls.connect(
-      { host, port, servername: host, timeout: 15000 },
-      () => {}
-    );
+  const cleanSubject = opts.subject.replace(/[\r\n]+/g, " ").trim();
+  const encodedSubject = `=?UTF-8?B?${Buffer.from(cleanSubject, "utf8").toString("base64")}?=`;
+  const stuffedBody = dotStuffSmtpBody(opts.body);
+  const msgData = [
+    `From: <${user}>`,
+    `To: <${to}>`,
+    `Subject: ${encodedSubject}`,
+    `MIME-Version: 1.0`,
+    `Content-Type: text/plain; charset=UTF-8`,
+    ``,
+    stuffedBody,
+    `.`,
+  ].join("\r\n");
 
+  const useStartTls = port === 587;
+
+  return new Promise((resolve, reject) => {
+    let activeSocket: net.Socket | tls.TLSSocket;
     let buffer = "";
     let step = 0;
     let settled = false;
+    let upgraded = !useStartTls;
 
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
       try {
-        socket.end();
+        activeSocket.end();
       } catch {
         // ignore
       }
@@ -297,23 +406,10 @@ export async function sendSmtpTrigger(opts: {
     };
 
     const sendLine = (line: string) => {
-      socket.write(line + "\r\n");
+      activeSocket.write(line + "\r\n");
     };
 
-    const encodedSubject = `=?UTF-8?B?${Buffer.from(opts.subject, "utf8").toString("base64")}?=`;
-    const msgData = [
-      `From: <${user}>`,
-      `To: <${to}>`,
-      `Subject: ${encodedSubject}`,
-      `MIME-Version: 1.0`,
-      `Content-Type: text/plain; charset=UTF-8`,
-      ``,
-      opts.body.replace(/\r?\n/g, "\r\n"),
-      `.`,
-    ].join("\r\n");
-
-    const commands: Array<{ expect: number; send: () => void }> = [
-      { expect: 220, send: () => sendLine("EHLO mac-remote-mcp.local") },
+    const postTlsCommands: Array<{ expect: number; send: () => void }> = [
       { expect: 250, send: () => sendLine("AUTH LOGIN") },
       { expect: 334, send: () => sendLine(Buffer.from(user, "utf8").toString("base64")) },
       { expect: 334, send: () => sendLine(Buffer.from(pass, "utf8").toString("base64")) },
@@ -324,10 +420,22 @@ export async function sendSmtpTrigger(opts: {
       { expect: 250, send: () => sendLine("QUIT") },
     ];
 
-    socket.on("timeout", () => finish(new Error(`连接 ${host}:${port} 超时`)));
-    socket.on("error", (err) => finish(err));
+    const commands: Array<{ expect: number; send: () => void; upgradeStartTls?: boolean }> = useStartTls
+      ? [
+          { expect: 220, send: () => sendLine("EHLO mac-remote-mcp.local") },
+          { expect: 250, send: () => sendLine("STARTTLS") },
+          { expect: 220, send: () => {}, upgradeStartTls: true },
+          ...postTlsCommands,
+        ]
+      : [
+          { expect: 220, send: () => sendLine("EHLO mac-remote-mcp.local") },
+          ...postTlsCommands,
+        ];
 
-    socket.on("data", (chunk) => {
+    const onTimeout = () => finish(new Error(`连接 ${host}:${port} 超时`));
+    const onError = (err: Error) => finish(err);
+
+    const onData = (chunk: Buffer | string) => {
       buffer += chunk.toString("utf8");
       const lines = buffer.split("\r\n");
       buffer = lines.pop() || "";
@@ -348,13 +456,45 @@ export async function sendSmtpTrigger(opts: {
           return;
         }
         step++;
+
+        if (cur.upgradeStartTls && !upgraded) {
+          upgraded = true;
+          const plain = activeSocket;
+          plain.removeListener("data", onData);
+          plain.removeListener("error", onError);
+          plain.removeListener("timeout", onTimeout);
+          buffer = "";
+
+          const tlsSock = tls.connect(
+            { socket: plain, servername: host, timeout: 15000 },
+            () => {
+              sendLine("EHLO mac-remote-mcp.local");
+            }
+          );
+          activeSocket = tlsSock;
+          tlsSock.on("timeout", onTimeout);
+          tlsSock.on("error", onError);
+          tlsSock.on("data", onData);
+          return;
+        }
+
         cur.send();
         if (step >= commands.length) {
           setTimeout(() => finish(), 150);
           return;
         }
       }
-    });
+    };
+
+    if (useStartTls) {
+      activeSocket = net.connect({ host, port, timeout: 15000 });
+    } else {
+      activeSocket = tls.connect({ host, port, servername: host, timeout: 15000 });
+    }
+
+    activeSocket.on("timeout", onTimeout);
+    activeSocket.on("error", onError);
+    activeSocket.on("data", onData);
   });
 }
 
@@ -365,7 +505,6 @@ export async function notifyQueueTaskSubmitted(task: {
   id: string;
   title: string;
   project?: string;
-  routeKey?: string;
   driveMode?: "tunnel" | "drive" | "hybrid";
   driveFolderName?: string;
 }): Promise<{ sent: boolean; error?: string }> {
@@ -389,13 +528,12 @@ export async function notifyQueueTaskSubmitted(task: {
       recipientEmail: eff.recipientEmail,
       smtpHost: eff.smtpHost,
       smtpPort: eff.smtpPort,
-      subject: `${cfg.subjectTag}${task.routeKey ? `[${task.routeKey}]` : ""} ${task.id} - ${task.title}`,
+      subject: `${cfg.subjectTag} ${task.id} - ${task.title}`,
       body: [
         `Mac Remote MCP 本地异步队列收到新任务：`,
         `Task ID: ${task.id}`,
         `Title: ${task.title}`,
         task.project ? `Project: ${task.project}` : "",
-        task.routeKey ? `Route: ${task.routeKey}` : "",
         `Transport: ${mode}`,
         ``,
         instructionLine,

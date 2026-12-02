@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { ensureDataDir, getDataDir } from "./config.js";
+import { atomicWriteJsonSync, withFileLockSync } from "./file-lock.js";
+import { deleteSecret, getSecret, setSecret } from "./keychain.js";
 
 export type ExternalProviderKind = "magpie" | "openai" | "anthropic" | "gemini";
 export type ExternalRoutingMode = "off" | "single" | "orchestrator";
@@ -67,6 +69,10 @@ export interface ExternalModelsPublicState {
 }
 
 const MAGPIE_AUTO_PROVIDER_ID = "magpie_auto";
+
+function providerSecretAccount(id: string): string {
+  return `ext-provider:${id}`;
+}
 
 let magpieAutoCache: MagpieAutoStatus = {
   detected: false,
@@ -179,19 +185,35 @@ function normalizeBaseUrl(raw: string): string {
   return raw.trim().replace(/\/+$/, "");
 }
 
-export function loadExternalModelsStore(): ExternalModelsStoreFile {
-  const p = getExternalModelsPath();
-  const empty: ExternalModelsStoreFile = {
+function createEmptyStore(): ExternalModelsStoreFile {
+  return {
     providers: [],
-    routing: { ...DEFAULT_ROUTING },
+    routing: {
+      mode: "off",
+      singleModel: { providerId: "", modelId: "" },
+      plannerModel: { providerId: "native", modelId: "Antigravity Native" },
+      executorModel: { providerId: "", modelId: "" },
+    },
     updatedAt: "",
   };
-  if (!fs.existsSync(p)) return empty;
+}
+
+function readExternalModelsDiskUnlocked(): {
+  store: ExternalModelsStoreFile;
+  hasLegacyKeys: boolean;
+} {
+  const p = getExternalModelsPath();
+  if (!fs.existsSync(p)) {
+    return { store: createEmptyStore(), hasLegacyKeys: false };
+  }
   try {
     const raw = JSON.parse(fs.readFileSync(p, "utf8")) as Partial<ExternalModelsStoreFile>;
-    const providers = Array.isArray(raw.providers)
+    const rawProviders = Array.isArray(raw.providers)
       ? (raw.providers as ExternalProviderRecord[]).filter((x) => x && typeof x.id === "string")
       : [];
+    const hasLegacyKeys = rawProviders.some(
+      (x) => typeof x.apiKey === "string" && x.apiKey.trim().length > 0
+    );
     const r = raw.routing;
     const mode: ExternalRoutingMode =
       r?.mode === "single" || r?.mode === "orchestrator" ? r.mode : "off";
@@ -211,31 +233,78 @@ export function loadExternalModelsStore(): ExternalModelsStoreFile {
       },
     };
     return {
-      providers,
-      routing,
-      updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : "",
+      store: {
+        providers: rawProviders,
+        routing,
+        updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : "",
+      },
+      hasLegacyKeys,
     };
   } catch {
-    return empty;
+    return { store: createEmptyStore(), hasLegacyKeys: false };
   }
+}
+
+function hydrateProvidersFromKeychain(store: ExternalModelsStoreFile): ExternalModelsStoreFile {
+  return {
+    ...store,
+    providers: store.providers.map((prov) => ({
+      ...prov,
+      apiKey: getSecret(providerSecretAccount(prov.id)) || "",
+    })),
+  };
+}
+
+function loadExternalModelsStoreUnlocked(): ExternalModelsStoreFile {
+  const { store, hasLegacyKeys } = readExternalModelsDiskUnlocked();
+  if (hasLegacyKeys) {
+    for (const prov of store.providers) {
+      if (typeof prov.apiKey === "string" && prov.apiKey.trim()) {
+        setSecret(providerSecretAccount(prov.id), prov.apiKey.trim());
+      }
+    }
+    saveExternalModelsStore(store);
+  }
+  return hydrateProvidersFromKeychain(store);
+}
+
+export function loadExternalModelsStore(): ExternalModelsStoreFile {
+  const p = getExternalModelsPath();
+  const initial = readExternalModelsDiskUnlocked();
+  if (initial.hasLegacyKeys) {
+    withFileLockSync(p, () => {
+      const latest = readExternalModelsDiskUnlocked();
+      if (latest.hasLegacyKeys) {
+        for (const prov of latest.store.providers) {
+          if (typeof prov.apiKey === "string" && prov.apiKey.trim()) {
+            setSecret(providerSecretAccount(prov.id), prov.apiKey.trim());
+          }
+        }
+        saveExternalModelsStore(latest.store);
+      }
+    });
+  }
+  return hydrateProvidersFromKeychain(readExternalModelsDiskUnlocked().store);
 }
 
 export function saveExternalModelsStore(store: ExternalModelsStoreFile): ExternalModelsStoreFile {
   ensureDataDir();
-  const next: ExternalModelsStoreFile = {
+  const updatedAt = new Date().toISOString();
+  const sliced = store.providers.slice(0, 40);
+  const diskStore: ExternalModelsStoreFile = {
     ...store,
-    providers: store.providers.slice(0, 40),
-    updatedAt: new Date().toISOString(),
+    providers: sliced.map((prov) => ({ ...prov, apiKey: "" })),
+    updatedAt,
   };
-  const p = getExternalModelsPath();
-  const tmp = `${p}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(tmp, p);
-  return next;
+  atomicWriteJsonSync(getExternalModelsPath(), diskStore, 0o600);
+  return {
+    ...store,
+    providers: sliced,
+    updatedAt,
+  };
 }
 
-export function getExternalModelsPublicState(): ExternalModelsPublicState {
-  const store = loadExternalModelsStore();
+function buildPublicState(store: ExternalModelsStoreFile): ExternalModelsPublicState {
   const providers: ExternalProviderPublic[] = store.providers.map(({ apiKey, ...rest }) => ({
     ...rest,
     hasApiKey: Boolean(apiKey),
@@ -275,6 +344,10 @@ export function getExternalModelsPublicState(): ExternalModelsPublicState {
   };
 }
 
+export function getExternalModelsPublicState(): ExternalModelsPublicState {
+  return buildPublicState(loadExternalModelsStore());
+}
+
 export function upsertExternalProvider(input: {
   id?: string;
   name: string;
@@ -293,110 +366,132 @@ export function upsertExternalProvider(input: {
     return { ok: false, error: "请输入有效的 http:// 或 https:// 接口地址", state: getExternalModelsPublicState() };
   }
 
-  const store = loadExternalModelsStore();
-  const now = new Date().toISOString();
-  const idx = input.id ? store.providers.findIndex((p) => p.id === input.id) : -1;
+  return withFileLockSync(getExternalModelsPath(), () => {
+    const store = loadExternalModelsStoreUnlocked();
+    const now = new Date().toISOString();
+    const idx = input.id ? store.providers.findIndex((p) => p.id === input.id) : -1;
 
-  const cleanModels = Array.isArray(input.models)
-    ? Array.from(new Set(input.models.map((m) => String(m).trim()).filter(Boolean)))
-    : undefined;
+    const cleanModels = Array.isArray(input.models)
+      ? Array.from(new Set(input.models.map((m) => String(m).trim()).filter(Boolean)))
+      : undefined;
 
-  let saved: ExternalProviderRecord;
-  if (idx >= 0) {
-    const cur = store.providers[idx];
-    saved = {
-      ...cur,
-      name,
-      kind: input.kind,
-      baseUrl,
-      apiKey: typeof input.apiKey === "string" && input.apiKey.trim() ? input.apiKey.trim() : cur.apiKey,
-      enabled: typeof input.enabled === "boolean" ? input.enabled : cur.enabled,
-      models: cleanModels && cleanModels.length > 0 ? cleanModels : cur.models,
-      updatedAt: now,
+    const suppliedKey = typeof input.apiKey === "string" && input.apiKey.trim() ? input.apiKey.trim() : "";
+    let saved: ExternalProviderRecord;
+
+    if (idx >= 0) {
+      const cur = store.providers[idx];
+      const nextId = cur.id;
+      if (suppliedKey) {
+        setSecret(providerSecretAccount(nextId), suppliedKey);
+      }
+      const effectiveKey = suppliedKey || cur.apiKey;
+      saved = {
+        ...cur,
+        name,
+        kind: input.kind,
+        baseUrl,
+        apiKey: effectiveKey,
+        enabled: typeof input.enabled === "boolean" ? input.enabled : cur.enabled,
+        models: cleanModels && cleanModels.length > 0 ? cleanModels : cur.models,
+        updatedAt: now,
+      };
+      store.providers[idx] = saved;
+    } else {
+      const newId = `prov_${crypto.randomBytes(4).toString("hex")}`;
+      if (suppliedKey) {
+        setSecret(providerSecretAccount(newId), suppliedKey);
+      }
+      saved = {
+        id: newId,
+        name,
+        kind: input.kind,
+        baseUrl,
+        apiKey: suppliedKey,
+        enabled: input.enabled !== false,
+        models: cleanModels || [],
+        lastSyncAt: "",
+        lastError: "",
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.providers.push(saved);
+    }
+
+    const updated = saveExternalModelsStore(store);
+    const { apiKey: _hidden, ...pub } = saved;
+    return {
+      ok: true,
+      provider: { ...pub, hasApiKey: Boolean(saved.apiKey) },
+      state: buildPublicState(updated),
     };
-    store.providers[idx] = saved;
-  } else {
-    saved = {
-      id: `prov_${crypto.randomBytes(4).toString("hex")}`,
-      name,
-      kind: input.kind,
-      baseUrl,
-      apiKey: (input.apiKey || "").trim(),
-      enabled: input.enabled !== false,
-      models: cleanModels || [],
-      lastSyncAt: "",
-      lastError: "",
-      createdAt: now,
-      updatedAt: now,
-    };
-    store.providers.push(saved);
-  }
-
-  saveExternalModelsStore(store);
-  const { apiKey: _hidden, ...pub } = saved;
-  return {
-    ok: true,
-    provider: { ...pub, hasApiKey: Boolean(saved.apiKey) },
-    state: getExternalModelsPublicState(),
-  };
+  });
 }
 
 export function deleteExternalProvider(id: string): { ok: boolean; state: ExternalModelsPublicState } {
-  const store = loadExternalModelsStore();
-  const next = store.providers.filter((p) => p.id !== id);
-  if (next.length === store.providers.length) {
-    return { ok: false, state: getExternalModelsPublicState() };
-  }
-  store.providers = next;
-  if (store.routing.singleModel.providerId === id) {
-    store.routing.singleModel = { providerId: "", modelId: "" };
-  }
-  if (store.routing.plannerModel.providerId === id) {
-    store.routing.plannerModel = { providerId: "native", modelId: "Antigravity Native" };
-  }
-  if (store.routing.executorModel.providerId === id) {
-    store.routing.executorModel = { providerId: "", modelId: "" };
-  }
-  saveExternalModelsStore(store);
-  return { ok: true, state: getExternalModelsPublicState() };
+  return withFileLockSync(getExternalModelsPath(), () => {
+    const store = loadExternalModelsStoreUnlocked();
+    const next = store.providers.filter((p) => p.id !== id);
+    if (next.length === store.providers.length) {
+      return { ok: false, state: buildPublicState(store) };
+    }
+    store.providers = next;
+    if (store.routing.singleModel.providerId === id) {
+      store.routing.singleModel = { providerId: "", modelId: "" };
+    }
+    if (store.routing.plannerModel.providerId === id) {
+      store.routing.plannerModel = { providerId: "native", modelId: "Antigravity Native" };
+    }
+    if (store.routing.executorModel.providerId === id) {
+      store.routing.executorModel = { providerId: "", modelId: "" };
+    }
+    deleteSecret(providerSecretAccount(id));
+    const updated = saveExternalModelsStore(store);
+    return { ok: true, state: buildPublicState(updated) };
+  });
 }
 
 export function updateExternalRouting(patch: Partial<ExternalRoutingConfig>): ExternalModelsPublicState {
-  const store = loadExternalModelsStore();
-  if (patch.mode === "off" || patch.mode === "single" || patch.mode === "orchestrator") {
-    store.routing.mode = patch.mode;
-  }
-  if (patch.singleModel) {
-    store.routing.singleModel = {
-      providerId: String(patch.singleModel.providerId || ""),
-      modelId: String(patch.singleModel.modelId || ""),
-    };
-  }
-  if (patch.plannerModel) {
-    store.routing.plannerModel = {
-      providerId: String(patch.plannerModel.providerId || "native"),
-      modelId: String(patch.plannerModel.modelId || "Antigravity Native"),
-    };
-  }
-  if (patch.executorModel) {
-    store.routing.executorModel = {
-      providerId: String(patch.executorModel.providerId || ""),
-      modelId: String(patch.executorModel.modelId || ""),
-    };
-  }
-  saveExternalModelsStore(store);
-  return getExternalModelsPublicState();
+  return withFileLockSync(getExternalModelsPath(), () => {
+    const store = loadExternalModelsStoreUnlocked();
+    if (patch.mode === "off" || patch.mode === "single" || patch.mode === "orchestrator") {
+      store.routing.mode = patch.mode;
+    }
+    if (patch.singleModel) {
+      store.routing.singleModel = {
+        providerId: String(patch.singleModel.providerId || ""),
+        modelId: String(patch.singleModel.modelId || ""),
+      };
+    }
+    if (patch.plannerModel) {
+      store.routing.plannerModel = {
+        providerId: String(patch.plannerModel.providerId || "native"),
+        modelId: String(patch.plannerModel.modelId || "Antigravity Native"),
+      };
+    }
+    if (patch.executorModel) {
+      store.routing.executorModel = {
+        providerId: String(patch.executorModel.providerId || ""),
+        modelId: String(patch.executorModel.modelId || ""),
+      };
+    }
+    const updated = saveExternalModelsStore(store);
+    return buildPublicState(updated);
+  });
 }
 
 export async function syncExternalProviderModels(
   providerId: string
 ): Promise<{ ok: boolean; models: string[]; error?: string; state: ExternalModelsPublicState }> {
-  const store = loadExternalModelsStore();
-  const idx = store.providers.findIndex((p) => p.id === providerId);
-  if (idx < 0) {
-    return { ok: false, models: [], error: `未找到供应商: ${providerId}`, state: getExternalModelsPublicState() };
+  const initialStore = loadExternalModelsStore();
+  const prov = initialStore.providers.find((p) => p.id === providerId);
+  if (!prov) {
+    return {
+      ok: false,
+      models: [],
+      error: `未找到供应商: ${providerId}`,
+      state: buildPublicState(initialStore),
+    };
   }
-  const prov = store.providers[idx];
 
   const buildModelsUrl = () => {
     const base = normalizeBaseUrl(prov.baseUrl);
@@ -408,6 +503,9 @@ export async function syncExternalProviderModels(
     if (base.endsWith("/v1")) return `${base}/models`;
     return `${base}/v1/models`;
   };
+
+  let fetchedModels: string[] | null = null;
+  let syncError = "";
 
   try {
     const headers: Record<string, string> = { Accept: "application/json" };
@@ -426,44 +524,69 @@ export async function syncExternalProviderModels(
 
     if (!resp.ok) {
       const txt = await resp.text().catch(() => "");
-      const err = `HTTP ${resp.status}: ${txt.slice(0, 120) || resp.statusText}`;
-      store.providers[idx] = { ...prov, lastError: err, updatedAt: new Date().toISOString() };
-      saveExternalModelsStore(store);
-      return { ok: false, models: prov.models, error: err, state: getExternalModelsPublicState() };
+      syncError = `HTTP ${resp.status}: ${txt.slice(0, 120) || resp.statusText}`;
+    } else {
+      const json = (await resp.json()) as Record<string, unknown>;
+      if (Array.isArray(json.data)) {
+        fetchedModels = json.data
+          .map((item) => String((item as Record<string, unknown>)?.id || "").trim())
+          .filter(Boolean);
+      } else if (Array.isArray(json.models)) {
+        fetchedModels = json.models
+          .map((item) => {
+            const obj = item as Record<string, unknown>;
+            return String(obj?.name || obj?.id || "").replace(/^models\//, "").trim();
+          })
+          .filter(Boolean);
+      } else {
+        fetchedModels = [];
+      }
+    }
+  } catch (err) {
+    syncError = err instanceof Error ? err.message : String(err);
+  }
+
+  return withFileLockSync(getExternalModelsPath(), () => {
+    const latestStore = loadExternalModelsStoreUnlocked();
+    const idx = latestStore.providers.findIndex((p) => p.id === providerId);
+    if (idx < 0) {
+      return {
+        ok: false,
+        models: [],
+        error: `供应商已被删除: ${providerId}`,
+        state: buildPublicState(latestStore),
+      };
     }
 
-    const json = (await resp.json()) as Record<string, unknown>;
-    let fetched: string[] = [];
-    if (Array.isArray(json.data)) {
-      fetched = json.data
-        .map((item) => String((item as Record<string, unknown>)?.id || "").trim())
-        .filter(Boolean);
-    } else if (Array.isArray(json.models)) {
-      fetched = json.models
-        .map((item) => {
-          const obj = item as Record<string, unknown>;
-          return String(obj?.name || obj?.id || "").replace(/^models\//, "").trim();
-        })
-        .filter(Boolean);
-    }
-
-    const merged = Array.from(new Set([...fetched, ...prov.models])).slice(0, 100);
+    const latestProv = latestStore.providers[idx];
     const now = new Date().toISOString();
-    store.providers[idx] = {
-      ...prov,
+
+    if (fetchedModels === null) {
+      latestStore.providers[idx] = { ...latestProv, lastError: syncError, updatedAt: now };
+      const saved = saveExternalModelsStore(latestStore);
+      return {
+        ok: false,
+        models: latestProv.models,
+        error: syncError,
+        state: buildPublicState(saved),
+      };
+    }
+
+    const merged = Array.from(new Set([...fetchedModels, ...latestProv.models])).slice(0, 100);
+    latestStore.providers[idx] = {
+      ...latestProv,
       models: merged,
       lastSyncAt: now,
       lastError: "",
       updatedAt: now,
     };
-    saveExternalModelsStore(store);
-    return { ok: true, models: merged, state: getExternalModelsPublicState() };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    store.providers[idx] = { ...prov, lastError: msg, updatedAt: new Date().toISOString() };
-    saveExternalModelsStore(store);
-    return { ok: false, models: prov.models, error: msg, state: getExternalModelsPublicState() };
-  }
+    const saved = saveExternalModelsStore(latestStore);
+    return {
+      ok: true,
+      models: merged,
+      state: buildPublicState(saved),
+    };
+  });
 }
 
 export async function callExternalModelOnce(opts: {

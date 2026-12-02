@@ -1,8 +1,16 @@
 import http from "node:http";
+import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import express, { Express, Request, Response } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { loadOrInitConfig, loadPolicy, loadTunnelConfig } from "./config.js";
+import {
+  loadOrInitConfig,
+  loadPolicy,
+  loadTunnelConfig,
+  removeAdminTokenIfMatch,
+  setActiveAdminPort,
+  writeAdminToken,
+} from "./config.js";
 import { createAdminApp } from "./admin.js";
 import { createMcpServer } from "./mcp-server.js";
 import { AuthenticatedRequest, createOAuthRouter, OAuthStore } from "./oauth.js";
@@ -126,6 +134,8 @@ export async function startServers(overrides?: {
   adminServerHttp: http.Server;
   mcpPort: number;
   adminPort: number;
+  adminToken: string;
+  companionToken: string;
   close: () => Promise<void>;
 }> {
   const config = loadOrInitConfig();
@@ -134,9 +144,12 @@ export async function startServers(overrides?: {
 
   const policy = loadPolicy();
   const store = new OAuthStore(config);
+  const adminToken = crypto.randomBytes(32).toString("hex");
+  const companionToken = crypto.randomBytes(24).toString("hex");
+  writeAdminToken(adminToken);
 
   const publicApp = createPublicApp(config, store);
-  const adminApp = createAdminApp(config, store);
+  const adminApp = createAdminApp(config, store, { adminToken, companionToken });
 
   const mcpServerHttp = await new Promise<http.Server>((resolve, reject) => {
     const srv = publicApp.listen(config.mcpPort, "127.0.0.1", () => resolve(srv));
@@ -153,6 +166,7 @@ export async function startServers(overrides?: {
   const actualMcpPort = typeof mcpAddr === "object" && mcpAddr ? mcpAddr.port : config.mcpPort;
   const actualAdminPort =
     typeof adminAddr === "object" && adminAddr ? adminAddr.port : config.adminPort;
+  setActiveAdminPort(actualAdminPort);
 
   if (!overrides?.quiet) {
     const tunnel = loadTunnelConfig();
@@ -180,6 +194,7 @@ export async function startServers(overrides?: {
       new Promise<void>((res) => mcpServerHttp.close(() => res())),
       new Promise<void>((res) => adminServerHttp.close(() => res())),
     ]);
+    removeAdminTokenIfMatch(adminToken);
   };
 
   return {
@@ -189,6 +204,8 @@ export async function startServers(overrides?: {
     adminServerHttp,
     mcpPort: actualMcpPort,
     adminPort: actualAdminPort,
+    adminToken,
+    companionToken,
     close,
   };
 }

@@ -4,8 +4,9 @@ import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ensureDataDir, getDataDir } from "../config.js";
+import { atomicWriteFileSync, atomicWriteJsonSync, withFileLockSync } from "../file-lock.js";
 import { archiveDriveInboxTask } from "../queue-drive.js";
-import { activateDispatcherByRouteKey, recordSessionTaskCompleted } from "../session-dispatch.js";
+import { activateDispatcherByRouteKey, recordGlobalTaskCompleted } from "../session-dispatch.js";
 import { runAuthorizedTool, textResult } from "../security.js";
 
 export interface QueueSubTask {
@@ -60,10 +61,7 @@ function saveQueueTasksRaw(tasks: QueueTask[]): void {
   ensureDataDir();
   const dir = getQueueDir();
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const p = getQueueTasksPath();
-  const tmp = `${p}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(tasks.slice(0, 60), null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(tmp, p);
+  atomicWriteJsonSync(getQueueTasksPath(), tasks.slice(0, 60), 0o600);
 }
 
 export function listQueueTasks(limit = 30): QueueTask[] {
@@ -79,34 +77,38 @@ export function submitQueueTask(opts: {
   source?: string;
   subTasks?: QueueSubTask[];
 }): QueueTask {
-  const now = new Date().toISOString();
-  const task: QueueTask = {
-    id: `task_${crypto.randomBytes(4).toString("hex")}`,
-    title: opts.title.trim() || "未命名委托任务",
-    prompt: opts.prompt.trim(),
-    ...(opts.project?.trim() ? { project: opts.project.trim() } : {}),
-    ...(opts.agSessionId?.trim() ? { agSessionId: opts.agSessionId.trim() } : {}),
-    ...(opts.routeKey?.trim() ? { routeKey: opts.routeKey.trim() } : {}),
-    source: (opts.source || "local").trim(),
-    status: "pending",
-    progress: 0,
-    stage: "等待网页版 AI 领取...",
-    subTasks: opts.subTasks || [],
-    createdAt: now,
-    updatedAt: now,
-  };
-  const all = loadQueueTasksRaw();
-  all.unshift(task);
-  saveQueueTasksRaw(all);
-  return task;
+  return withFileLockSync(getQueueTasksPath(), () => {
+    const now = new Date().toISOString();
+    const task: QueueTask = {
+      id: `task_${crypto.randomBytes(4).toString("hex")}`,
+      title: opts.title.trim() || "未命名委托任务",
+      prompt: opts.prompt.trim(),
+      ...(opts.project?.trim() ? { project: opts.project.trim() } : {}),
+      ...(opts.agSessionId?.trim() ? { agSessionId: opts.agSessionId.trim() } : {}),
+      ...(opts.routeKey?.trim() ? { routeKey: opts.routeKey.trim() } : {}),
+      source: (opts.source || "local").trim(),
+      status: "pending",
+      progress: 0,
+      stage: "等待网页版 AI 领取...",
+      subTasks: opts.subTasks || [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    const all = loadQueueTasksRaw();
+    all.unshift(task);
+    saveQueueTasksRaw(all);
+    return task;
+  });
 }
 
 export function dismissQueueTask(id: string): boolean {
-  const all = loadQueueTasksRaw();
-  const next = all.filter((t) => t.id !== id);
-  if (next.length === all.length) return false;
-  saveQueueTasksRaw(next);
-  return true;
+  return withFileLockSync(getQueueTasksPath(), () => {
+    const all = loadQueueTasksRaw();
+    const next = all.filter((t) => t.id !== id);
+    if (next.length === all.length) return false;
+    saveQueueTasksRaw(next);
+    return true;
+  });
 }
 
 export function completeQueueTaskLocal(opts: {
@@ -117,47 +119,50 @@ export function completeQueueTaskLocal(opts: {
   error?: string;
   mirrorToDrive?: boolean;
 }): { ok: boolean; task?: QueueTask; resultPath?: string; error?: string } {
-  const all = loadQueueTasksRaw();
-  const idx = all.findIndex((t) => t.id === opts.taskId);
-  if (idx < 0) {
-    return { ok: false, error: `Queue task not found: ${opts.taskId}` };
-  }
-  const outDir = getQueueOutboxDir();
-  fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
-  const outPath = path.join(outDir, `${opts.taskId}-result.md`);
-  fs.writeFileSync(outPath, opts.resultMarkdown, { mode: 0o600 });
+  const result = withFileLockSync(getQueueTasksPath(), () => {
+    const all = loadQueueTasksRaw();
+    const idx = all.findIndex((t) => t.id === opts.taskId);
+    if (idx < 0) {
+      return { ok: false as const, error: `Queue task not found: ${opts.taskId}` };
+    }
+    const outDir = getQueueOutboxDir();
+    fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
+    const outPath = path.join(outDir, `${opts.taskId}-result.md`);
+    atomicWriteFileSync(outPath, opts.resultMarkdown, 0o600);
 
-  const now = new Date().toISOString();
-  const failed = Boolean(opts.failed);
-  all[idx] = {
-    ...all[idx],
-    status: failed ? "failed" : "completed",
-    progress: failed ? all[idx].progress : 100,
-    stage: failed ? (opts.error || "任务执行失败") : "已完成",
-    subTasks: all[idx].subTasks.map((s) =>
-      failed ? s : { ...s, status: "done" as const }
-    ),
-    resultPath: outPath,
-    resultSummary: opts.summary.trim(),
-    ...(opts.error ? { error: opts.error } : {}),
-    updatedAt: now,
-    completedAt: now,
-  };
-  saveQueueTasksRaw(all);
-  if (all[idx].agSessionId || all[idx].routeKey) {
-    const startedMs = Date.parse(all[idx].createdAt);
-    const latencyMs = Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : undefined;
-    recordSessionTaskCompleted({
-      agSessionId: all[idx].agSessionId,
-      routeKey: all[idx].routeKey,
-      summary: failed ? undefined : opts.summary,
-      latencyMs,
-    });
+    const now = new Date().toISOString();
+    const failed = Boolean(opts.failed);
+    all[idx] = {
+      ...all[idx],
+      status: failed ? "failed" : "completed",
+      progress: failed ? all[idx].progress : 100,
+      stage: failed ? opts.error || "任务执行失败" : "已完成",
+      subTasks: all[idx].subTasks.map((s) => (failed ? s : { ...s, status: "done" as const })),
+      resultPath: outPath,
+      resultSummary: opts.summary.trim(),
+      ...(opts.error ? { error: opts.error } : {}),
+      updatedAt: now,
+      completedAt: now,
+    };
+    saveQueueTasksRaw(all);
+    return { ok: true as const, task: all[idx], resultPath: outPath, failed };
+  });
+
+  if (!result.ok || !result.task) {
+    return { ok: false, error: result.error };
   }
+
+  const startedMs = Date.parse(result.task.createdAt);
+  const latencyMs = Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : undefined;
+  recordGlobalTaskCompleted({
+    summary: result.failed ? undefined : opts.summary,
+    latencyMs,
+  });
+
   if (opts.mirrorToDrive !== false) {
-    archiveDriveInboxTask(opts.taskId, failed ? undefined : opts.resultMarkdown);
+    archiveDriveInboxTask(opts.taskId, result.failed ? undefined : opts.resultMarkdown);
   }
-  return { ok: true, task: all[idx], resultPath: outPath };
+  return { ok: true, task: result.task, resultPath: result.resultPath };
 }
 
 export function registerQueueTools(server: McpServer): void {
@@ -182,8 +187,8 @@ export function registerQueueTools(server: McpServer): void {
           context: { clientId: extra.authInfo?.clientId },
         },
         async () => {
-          const all = loadQueueTasksRaw();
           if (listOnly) {
+            const all = loadQueueTasksRaw();
             return textResult(
               JSON.stringify(
                 {
@@ -197,38 +202,67 @@ export function registerQueueTools(server: McpServer): void {
             );
           }
 
-          let idx = -1;
-          if (taskId) {
-            idx = all.findIndex((t) => t.id === taskId);
-          } else {
-            // Claim oldest pending task
-            for (let i = all.length - 1; i >= 0; i--) {
-              if (all[i].status === "pending") {
-                idx = i;
-                break;
+          const claimed = withFileLockSync(getQueueTasksPath(), () => {
+            const all = loadQueueTasksRaw();
+            let idx = -1;
+            if (taskId) {
+              idx = all.findIndex((t) => t.id === taskId);
+            } else {
+              for (let i = all.length - 1; i >= 0; i--) {
+                if (all[i].status === "pending") {
+                  idx = i;
+                  break;
+                }
               }
             }
+
+            if (idx < 0) {
+              return { status: "missing" as const };
+            }
+
+            if (taskId && all[idx].status !== "pending") {
+              return { status: "already_claimed" as const, task: all[idx] };
+            }
+
+            const now = new Date().toISOString();
+            all[idx] = {
+              ...all[idx],
+              status: "running",
+              progress: Math.max(5, all[idx].progress),
+              stage: "已被网页版 AI 领取，正在开始处理...",
+              updatedAt: now,
+            };
+            saveQueueTasksRaw(all);
+            return { status: "claimed" as const, task: all[idx] };
+          });
+
+          if (claimed.status === "missing") {
+            return textResult(
+              JSON.stringify({ ok: true, hasTask: false, message: "当前没有待领取的委托任务" }, null, 2)
+            );
           }
 
-          if (idx < 0) {
-            return textResult(JSON.stringify({ ok: true, hasTask: false, message: "当前没有待领取的委托任务" }, null, 2));
+          if (claimed.status === "already_claimed") {
+            return textResult(
+              JSON.stringify(
+                {
+                  ok: true,
+                  hasTask: false,
+                  message: "该任务已被领取或已完成",
+                  task: claimed.task,
+                },
+                null,
+                2
+              )
+            );
           }
 
-          const now = new Date().toISOString();
-          all[idx] = {
-            ...all[idx],
-            status: "running",
-            progress: Math.max(5, all[idx].progress),
-            stage: "已被网页版 AI 领取，正在开始处理...",
-            updatedAt: now,
-          };
-          saveQueueTasksRaw(all);
           return textResult(
             JSON.stringify(
               {
                 ok: true,
                 hasTask: true,
-                task: all[idx],
+                task: claimed.task,
                 tip: "Call queue_update_progress(taskId, progress, stage, subTasks) at each milestone so the user sees live progress on their Mac HUD, and finish with queue_complete_task.",
               },
               null,
@@ -270,21 +304,27 @@ export function registerQueueTools(server: McpServer): void {
           context: { clientId: extra.authInfo?.clientId },
         },
         async () => {
-          const all = loadQueueTasksRaw();
-          const idx = all.findIndex((t) => t.id === taskId);
-          if (idx < 0) {
+          const updated = withFileLockSync(getQueueTasksPath(), () => {
+            const all = loadQueueTasksRaw();
+            const idx = all.findIndex((t) => t.id === taskId);
+            if (idx < 0) return null;
+            all[idx] = {
+              ...all[idx],
+              status: "running",
+              progress: Math.max(0, Math.min(99, progress)),
+              stage: stage.trim(),
+              ...(subTasks ? { subTasks } : {}),
+              updatedAt: new Date().toISOString(),
+            };
+            saveQueueTasksRaw(all);
+            return all[idx];
+          });
+          if (!updated) {
             return textResult(`Queue task not found: ${taskId}`, true);
           }
-          all[idx] = {
-            ...all[idx],
-            status: "running",
-            progress: Math.max(0, Math.min(99, progress)),
-            stage: stage.trim(),
-            ...(subTasks ? { subTasks } : {}),
-            updatedAt: new Date().toISOString(),
-          };
-          saveQueueTasksRaw(all);
-          return textResult(JSON.stringify({ ok: true, taskId, progress: all[idx].progress, stage: all[idx].stage }));
+          return textResult(
+            JSON.stringify({ ok: true, taskId, progress: updated.progress, stage: updated.stage })
+          );
         }
       );
     }
@@ -345,11 +385,11 @@ export function registerQueueTools(server: McpServer): void {
   server.registerTool(
     "queue_register_dispatcher",
     {
-      title: "Register Active Web Task Dispatcher",
+      title: "Register Global Web Task Dispatcher",
       description:
-        "Activate a dedicated Gemini Web Task dispatcher routeKey in local Mac Remote MCP and immediately return any pending tasks queued for that route (激活专属网页版调度路由并检查待办任务).",
+        "Activate the global Gemini Web Task dispatcher in local Mac Remote MCP and immediately return any pending tasks queued for execution (激活全局网页版异步调度通道并检查待办任务).",
       inputSchema: {
-        routeKey: z.string().min(1).describe("Versioned dispatcher routeKey, e.g. 'nuist-v1' or 'avatar-v2'"),
+        routeKey: z.string().optional().describe("Optional dispatcher routeKey (defaults to global dispatcher)"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
@@ -357,24 +397,22 @@ export function registerQueueTools(server: McpServer): void {
       return runAuthorizedTool(
         {
           tool: "queue_register_dispatcher",
-          summary: `Activate dispatcher route ${routeKey}`,
+          summary: `Activate global dispatcher${routeKey ? ` (${routeKey})` : ""}`,
           tier: "safe_write",
           context: { clientId: extra.authInfo?.clientId },
         },
         async () => {
-          const activated = activateDispatcherByRouteKey(routeKey.trim());
+          const activated = activateDispatcherByRouteKey((routeKey || "global").trim());
           const all = loadQueueTasksRaw();
-          const pendingForRoute = all.filter(
-            (t) => t.status === "pending" && (!t.routeKey || t.routeKey === routeKey.trim())
-          );
+          const pendingTasks = all.filter((t) => t.status === "pending");
           return textResult(
             JSON.stringify(
               {
                 ok: true,
                 activated: Boolean(activated),
                 dispatcher: activated,
-                pendingCount: pendingForRoute.length,
-                pendingTasks: pendingForRoute.slice(0, 10),
+                pendingCount: pendingTasks.length,
+                pendingTasks: pendingTasks.slice(0, 10),
               },
               null,
               2

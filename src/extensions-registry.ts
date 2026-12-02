@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import crypto from "node:crypto";
 import { ensureDataDir, getDataDir } from "./config.js";
+import { atomicWriteJsonSync, withFileLockSync } from "./file-lock.js";
 
 export interface CompanionExtensionItem {
   id: string;
@@ -41,26 +41,14 @@ const BUNDLED_CATALOG: Array<Omit<CompanionExtensionItem, "enabled">> = [
   },
   {
     id: "ag-sidebar-dispatch",
-    name: "侧栏运行态与 Task 联动",
-    summary: "在侧栏高亮运行中会话与绑定 Gemini Web Task 的绿/黄/红健康状态灯",
+    name: "队列状态微指示",
+    summary: "在侧栏展示运行中会话与网页端异步队列任务实时进度（支持一键复制领任务口令）",
     category: "core",
     phase: "ready",
   },
-  {
-    id: "ag-session-branch",
-    name: "会话分支与原位编辑",
-    summary: "支持从任意历史轮次无损分支出新会话，长文本粘贴自动转 .txt 附件",
-    category: "workflow",
-    phase: "beta",
-  },
-  {
-    id: "ag-liquid-beam",
-    name: "单色液态玻璃流光动效",
-    summary: "Agent 工作中沿输入框边框呈现克制单色流光，空闲自动停止零占用",
-    category: "visual",
-    phase: "beta",
-  },
 ];
+
+const VALID_IDS = new Set(BUNDLED_CATALOG.map((c) => c.id));
 
 function getExtensionsPath(): string {
   return path.join(getDataDir(), "extensions.json");
@@ -74,7 +62,7 @@ function loadEnabledSet(): Set<string> {
   try {
     const raw = JSON.parse(fs.readFileSync(p, "utf8")) as Partial<ExtensionsStateFile>;
     if (Array.isArray(raw.enabledIds)) {
-      return new Set(raw.enabledIds.map((v) => String(v)));
+      return new Set(raw.enabledIds.map((v) => String(v)).filter((id) => VALID_IDS.has(id)));
     }
   } catch {
     // ignore
@@ -84,14 +72,11 @@ function loadEnabledSet(): Set<string> {
 
 function saveEnabledSet(set: Set<string>): void {
   ensureDataDir();
-  const p = getExtensionsPath();
   const payload: ExtensionsStateFile = {
-    enabledIds: Array.from(set),
+    enabledIds: Array.from(set).filter((id) => VALID_IDS.has(id)),
     updatedAt: new Date().toISOString(),
   };
-  const tmp = `${p}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(tmp, p);
+  atomicWriteJsonSync(getExtensionsPath(), payload, 0o600);
 }
 
 export function listCompanionExtensions(): CompanionExtensionItem[] {
@@ -106,12 +91,14 @@ export function toggleCompanionExtension(
   id: string,
   enabled: boolean
 ): { ok: boolean; error?: string; extensions: CompanionExtensionItem[] } {
-  if (!BUNDLED_CATALOG.some((c) => c.id === id)) {
+  if (!VALID_IDS.has(id)) {
     return { ok: false, error: `Unknown extension: ${id}`, extensions: listCompanionExtensions() };
   }
-  const set = loadEnabledSet();
-  if (enabled) set.add(id);
-  else set.delete(id);
-  saveEnabledSet(set);
-  return { ok: true, extensions: listCompanionExtensions() };
+  return withFileLockSync(getExtensionsPath(), () => {
+    const set = loadEnabledSet();
+    if (enabled) set.add(id);
+    else set.delete(id);
+    saveEnabledSet(set);
+    return { ok: true, extensions: listCompanionExtensions() };
+  });
 }

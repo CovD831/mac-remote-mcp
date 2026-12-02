@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import express, { NextFunction, Request, Response, Router } from "express";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { ensureDataDir, getOAuthStorePath, loadOrInitConfig } from "./config.js";
+import { atomicWriteJsonSync, withFileLockSync } from "./file-lock.js";
 import {
   OAuthClientRecord,
   OAuthRefreshRecord,
@@ -60,12 +61,36 @@ function escapeHtml(str: string): string {
     .replace(/'/g, "&#39;");
 }
 
+const DEFAULT_ALLOWED_OAUTH_REDIRECT_HOSTS = new Set([
+  "oauth-redirect.googleusercontent.com",
+  "oauth-redirect-sandbox.googleusercontent.com",
+  "gemini.google.com",
+  "aistudio.google.com",
+  "claude.ai",
+  "chatgpt.com",
+  "chat.openai.com",
+  "localhost",
+  "127.0.0.1",
+]);
+
+function getAllowedRedirectHosts(): Set<string> {
+  const extra = (process.env.OAUTH_ALLOWED_REDIRECT_HOSTS || "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  if (extra.length === 0) return DEFAULT_ALLOWED_OAUTH_REDIRECT_HOSTS;
+  return new Set([...DEFAULT_ALLOWED_OAUTH_REDIRECT_HOSTS, ...extra]);
+}
+
 function isValidRedirectUri(raw: string): boolean {
   try {
     const u = new URL(raw);
-    if (u.protocol === "https:") return true;
-    if (u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1")) {
-      return true;
+    const host = u.hostname.toLowerCase();
+    if (u.protocol === "http:") {
+      return host === "localhost" || host === "127.0.0.1";
+    }
+    if (u.protocol === "https:") {
+      return getAllowedRedirectHosts().has(host);
     }
     return false;
   } catch {
@@ -142,14 +167,9 @@ export class OAuthStore {
   private save(data: OAuthStoreData = this.data): void {
     ensureDataDir();
     const storePath = getOAuthStorePath();
-    const tmp = `${storePath}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, storePath);
-    try {
-      fs.chmodSync(storePath, 0o600);
-    } catch {
-      // ignore
-    }
+    withFileLockSync(storePath, () => {
+      atomicWriteJsonSync(storePath, data, 0o600);
+    });
   }
 
   private syncStaticClient(): void {
@@ -218,15 +238,21 @@ export class OAuthStore {
   matchesStaticRedirectFallback(client: OAuthClientRecord, redirectUri: string): boolean {
     if (client.redirectUris.includes(redirectUri)) return true;
     if (!client.isStatic) return false;
-    // Allow Google's dynamic oauth-redirect*.googleusercontent.com callbacks for pre-registered static client
+    // Allow only Google's official OAuth redirect endpoints for pre-registered static client
     try {
       const u = new URL(redirectUri);
-      return (
-        u.protocol === "https:" &&
-        (u.hostname === "oauth-redirect.googleusercontent.com" ||
-          u.hostname === "oauth-redirect-sandbox.googleusercontent.com" ||
-          u.hostname.endsWith(".googleusercontent.com"))
-      );
+      if (u.protocol !== "https:") return false;
+      const host = u.hostname.toLowerCase();
+      if (
+        host === "oauth-redirect.googleusercontent.com" ||
+        host === "oauth-redirect-sandbox.googleusercontent.com"
+      ) {
+        return true;
+      }
+      if (host === "gemini.google.com") {
+        return u.pathname.startsWith("/oauth/") || u.pathname.startsWith("/u/");
+      }
+      return false;
     } catch {
       return false;
     }
@@ -946,7 +972,7 @@ export function createOAuthRouter(store: OAuthStore, config: ServerConfig): {
 
     // Verify client_secret if confidential client
     if (client.clientSecretHash) {
-      if (!auth.clientSecret || sha256Hex(auth.clientSecret) !== client.clientSecretHash) {
+      if (!auth.clientSecret || !timingSafeStringEqual(sha256Hex(auth.clientSecret), client.clientSecretHash)) {
         res.status(401).json({
           error: "invalid_client",
           error_description: "Invalid client_secret",

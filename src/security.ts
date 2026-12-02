@@ -4,7 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { appendAudit, getDataDir, loadPolicy, PROJECT_DATA_DIR } from "./config.js";
+import { appendAudit, getActiveAdminPort, getDataDir, loadPolicy, PROJECT_DATA_DIR } from "./config.js";
 import { AuditDecision, PolicyConfig, RiskTier, ToolContext, ToolGroup } from "./types.js";
 
 const TOOL_GROUP_MAP: Record<string, ToolGroup> = {
@@ -218,6 +218,9 @@ const SENSITIVE_CMD_PATTERNS: RegExp[] = [
   /\/etc\/(?:shadow|sudoers)\b/i,
   /mac-remote-mcp\/data(?:\/|\b)/i,
   /\boauth-store\.json\b/i,
+  /\badmin\.token\b/i,
+  /\bcom\.mac-remote-mcp\.secrets\b/i,
+  /\bsecurity\s+(?:find|dump|export)-(?:generic|internet)-password\b/i,
 ];
 
 function splitShellArgs(command: string): string[] | null {
@@ -307,6 +310,17 @@ export function classifyShellCommand(
           reason: "Command references protected sensitive credential/keychain path",
         };
       }
+    }
+    const adminPorts = Array.from(new Set([3848, getActiveAdminPort()].filter((p) => p > 0)));
+    const adminPortRe = new RegExp(
+      `(?:127\\.0\\.0\\.1|localhost|\\[::1\\]):(?:${adminPorts.join("|")})(?:\\b|/)`,
+      "i"
+    );
+    if (adminPortRe.test(trimmed)) {
+      return {
+        tier: "blocked",
+        reason: "Command targets protected local admin control plane",
+      };
     }
     // Block broad recursive scans of home root (~, $HOME, /Users/<user>) that trigger macOS iCloud/Music/Pictures TCC prompts
     const homeDir = path.resolve(os.homedir());

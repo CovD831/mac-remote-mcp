@@ -2,12 +2,46 @@
 set -euo pipefail
 
 ADMIN_BASE="${MAC_REMOTE_MCP_ADMIN_URL:-http://127.0.0.1:3848}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ADMIN_TOKEN=""
 CMD="${1:-status}"
 shift || true
 
+load_admin_token() {
+  if [[ -n "${MAC_REMOTE_MCP_ADMIN_TOKEN:-}" ]]; then
+    ADMIN_TOKEN="$MAC_REMOTE_MCP_ADMIN_TOKEN"
+    return 0
+  fi
+  local candidates=()
+  if [[ -n "${MAC_REMOTE_MCP_DATA_DIR:-}" ]]; then
+    candidates+=("${MAC_REMOTE_MCP_DATA_DIR}/admin.token")
+  fi
+  candidates+=("${SCRIPT_DIR}/../../../data/admin.token")
+  local plist_root=""
+  plist_root="$(defaults read "/Applications/Mac Remote MCP.app/Contents/Info.plist" MacRemoteMCPProjectRoot 2>/dev/null || true)"
+  if [[ -n "$plist_root" ]]; then
+    candidates+=("${plist_root}/data/admin.token")
+  fi
+  candidates+=("${HOME}/Documents/flow/mac-remote-mcp/data/admin.token")
+  local p=""
+  for p in "${candidates[@]}"; do
+    if [[ -f "$p" ]]; then
+      ADMIN_TOKEN="$(tr -d '\r\n' < "$p" 2>/dev/null || true)"
+      if [[ -n "$ADMIN_TOKEN" ]]; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
 require_server() {
-  if ! curl -sf --max-time 2 "${ADMIN_BASE}/api/queue" >/dev/null 2>&1; then
+  if ! curl -sf --max-time 2 "${ADMIN_BASE}/api/health" >/dev/null 2>&1; then
     echo "Error: Mac Remote MCP local API (${ADMIN_BASE}) is not reachable. Launch Mac Remote MCP.app or run 'npm run service:restart'." >&2
+    exit 1
+  fi
+  if ! load_admin_token; then
+    echo "Error: Local admin token (data/admin.token) not found. Ensure Mac Remote MCP service is running locally." >&2
     exit 1
   fi
 }
@@ -66,6 +100,7 @@ PY
 )"
     RESP="$(curl -fsS -X POST "${ADMIN_BASE}/api/queue/submit" \
       -H "Content-Type: application/json" \
+      -H "X-Admin-Token: ${ADMIN_TOKEN}" \
       -d "$PAYLOAD")"
 
     if [[ "$WAIT_FOR_RESULT" -eq 0 ]]; then
@@ -91,7 +126,7 @@ PY
         exit 124
       fi
 
-      QJSON="$(curl -fsS "${ADMIN_BASE}/api/queue")"
+      QJSON="$(curl -fsS -H "X-Admin-Token: ${ADMIN_TOKEN}" "${ADMIN_BASE}/api/queue")"
       STATE_LINE="$(python3 - "$TASK_ID" "$QJSON" <<'PY'
 import json, sys
 tid = sys.argv[1]
@@ -132,7 +167,7 @@ PY
   status)
     TARGET_ID="${1:-}"
     require_server
-    RAW_JSON="$(curl -fsS "${ADMIN_BASE}/api/queue")"
+    RAW_JSON="$(curl -fsS -H "X-Admin-Token: ${ADMIN_TOKEN}" "${ADMIN_BASE}/api/queue")"
     python3 - "$TARGET_ID" "$RAW_JSON" <<'PY'
 import json, sys
 target = sys.argv[1]
@@ -161,7 +196,7 @@ PY
       exit 1
     fi
     require_server
-    RAW_JSON="$(curl -fsS "${ADMIN_BASE}/api/queue")"
+    RAW_JSON="$(curl -fsS -H "X-Admin-Token: ${ADMIN_TOKEN}" "${ADMIN_BASE}/api/queue")"
     RES_PATH="$(python3 - "$TARGET_ID" "$RAW_JSON" <<'PY'
 import json, sys
 target = sys.argv[1]

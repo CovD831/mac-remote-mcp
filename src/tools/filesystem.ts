@@ -18,10 +18,26 @@ import {
   runAuthorizedTool,
   textResult,
 } from "../security.js";
-import { RiskTier } from "../types.js";
+import { PolicyConfig, RiskTier } from "../types.js";
 
 const MAX_READ_BYTES = 64 * 1024;
 const MAX_READ_LINES = 400;
+
+function classifyFilesystemPath(
+  target: string,
+  policy: PolicyConfig
+): { tier: "blocked" | "allowed"; reason?: string } {
+  if (policy.protectSensitivePaths && isSensitivePath(target)) {
+    return { tier: "blocked", reason: `Access to protected sensitive path is blocked: ${target}` };
+  }
+  if (!isPathInAllowedRoots(target, policy.allowedRoots)) {
+    return {
+      tier: "blocked",
+      reason: `Access outside allowedRoots is blocked: ${target}. Add this directory to allowedRoots in Mac Remote MCP local settings.`,
+    };
+  }
+  return { tier: "allowed" };
+}
 
 function globToRegex(pattern: string): RegExp {
   const escaped = pattern
@@ -38,7 +54,7 @@ export function registerFilesystemTools(server: McpServer): void {
       title: "List Directory",
       description: "List files and folders inside a local macOS directory (查看本机 Mac 目录与文件列表).",
       inputSchema: {
-        path: z.string().default("~").describe("Directory path (supports ~)"),
+        path: z.string().optional().describe("Directory path (supports ~; defaults to first allowedRoot)"),
         includeHidden: z.boolean().optional().default(false).describe("Include dot-files"),
         maxEntries: z.number().int().min(1).max(500).optional().default(100),
       },
@@ -46,16 +62,16 @@ export function registerFilesystemTools(server: McpServer): void {
     },
     async ({ path: inputPath, includeHidden, maxEntries }, extra) => {
       const policy = loadPolicy();
-      const target = resolveSafePath(inputPath);
-      const blocked = policy.protectSensitivePaths && isSensitivePath(target);
-      const tier: RiskTier = blocked ? "blocked" : "read";
+      const target = resolveSafePath(inputPath?.trim() || policy.allowedRoots[0] || "~/Documents");
+      const check = classifyFilesystemPath(target, policy);
+      const tier: RiskTier = check.tier === "blocked" ? "blocked" : "read";
 
       return runAuthorizedTool(
         {
           tool: "list_directory",
           summary: `List directory ${target}`,
           tier,
-          blockReason: blocked ? `Access to protected sensitive path is blocked: ${target}` : undefined,
+          blockReason: check.reason,
           context: { clientId: extra.authInfo?.clientId },
         },
         async () => {
@@ -111,15 +127,15 @@ export function registerFilesystemTools(server: McpServer): void {
     async ({ path: inputPath, startLine, endLine }, extra) => {
       const policy = loadPolicy();
       const target = resolveSafePath(inputPath);
-      const blocked = policy.protectSensitivePaths && isSensitivePath(target);
-      const tier: RiskTier = blocked ? "blocked" : "read";
+      const check = classifyFilesystemPath(target, policy);
+      const tier: RiskTier = check.tier === "blocked" ? "blocked" : "read";
 
       return runAuthorizedTool(
         {
           tool: "read_file",
           summary: `Read file ${target}`,
           tier,
-          blockReason: blocked ? `Access to protected sensitive path is blocked: ${target}` : undefined,
+          blockReason: check.reason,
           context: { clientId: extra.authInfo?.clientId },
         },
         async () => {
@@ -179,7 +195,7 @@ export function registerFilesystemTools(server: McpServer): void {
       title: "Search Files",
       description: "Search files by filename glob/substring and optional text regex inside a directory.",
       inputSchema: {
-        rootPath: z.string().default("~/Documents").describe("Root directory to search"),
+        rootPath: z.string().optional().describe("Root directory to search (defaults to first allowedRoot)"),
         pattern: z.string().default("*").describe("Filename glob or substring (e.g. *.ts or report)"),
         contentRegex: z.string().optional().describe("Optional regex to search inside text files"),
         maxResults: z.number().int().min(1).max(200).optional().default(50),
@@ -188,16 +204,16 @@ export function registerFilesystemTools(server: McpServer): void {
     },
     async ({ rootPath, pattern, contentRegex, maxResults }, extra) => {
       const policy = loadPolicy();
-      const target = resolveSafePath(rootPath);
-      const blocked = policy.protectSensitivePaths && isSensitivePath(target);
-      const tier: RiskTier = blocked ? "blocked" : "read";
+      const target = resolveSafePath(rootPath?.trim() || policy.allowedRoots[0] || "~/Documents");
+      const check = classifyFilesystemPath(target, policy);
+      const tier: RiskTier = check.tier === "blocked" ? "blocked" : "read";
 
       return runAuthorizedTool(
         {
           tool: "search_files",
           summary: `Search files in ${target} matching ${pattern}`,
           tier,
-          blockReason: blocked ? `Access to protected sensitive path is blocked: ${target}` : undefined,
+          blockReason: check.reason,
           context: { clientId: extra.authInfo?.clientId },
         },
         async (activePolicy) => {
@@ -281,19 +297,15 @@ export function registerFilesystemTools(server: McpServer): void {
     async ({ path: inputPath, content, append }, extra) => {
       const policy = loadPolicy();
       const target = resolveSafePath(inputPath);
-      const blocked = policy.protectSensitivePaths && isSensitivePath(target);
-      const tier: RiskTier = blocked
-        ? "blocked"
-        : isPathInAllowedRoots(target, policy.allowedRoots)
-          ? "safe_write"
-          : "elevated";
+      const check = classifyFilesystemPath(target, policy);
+      const tier: RiskTier = check.tier === "blocked" ? "blocked" : "safe_write";
 
       return runAuthorizedTool(
         {
           tool: "write_file",
           summary: `${append ? "Append" : "Write"} ${Buffer.byteLength(content, "utf8")} bytes to ${target}`,
           tier,
-          blockReason: blocked ? `Writing to protected sensitive path is blocked: ${target}` : undefined,
+          blockReason: check.reason,
           context: { clientId: extra.authInfo?.clientId },
         },
         async () => {
@@ -338,12 +350,8 @@ export function registerFilesystemTools(server: McpServer): void {
     async ({ path: inputPath, target: findText, replacement, replaceAll, edits }, extra) => {
       const policy = loadPolicy();
       const target = resolveSafePath(inputPath);
-      const blocked = policy.protectSensitivePaths && isSensitivePath(target);
-      const tier: RiskTier = blocked
-        ? "blocked"
-        : isPathInAllowedRoots(target, policy.allowedRoots)
-          ? "safe_write"
-          : "elevated";
+      const check = classifyFilesystemPath(target, policy);
+      const tier: RiskTier = check.tier === "blocked" ? "blocked" : "safe_write";
 
       const ops: Array<{ target: string; replacement: string; replaceAll: boolean }> =
         edits && edits.length > 0
@@ -357,7 +365,7 @@ export function registerFilesystemTools(server: McpServer): void {
           tool: "edit_file",
           summary: `Edit file ${target} (${ops.length} op${ops.length === 1 ? "" : "s"})`,
           tier,
-          blockReason: blocked ? `Editing protected sensitive path is blocked: ${target}` : undefined,
+          blockReason: check.reason,
           context: { clientId: extra.authInfo?.clientId },
         },
         async () => {
@@ -415,19 +423,17 @@ export function registerFilesystemTools(server: McpServer): void {
       const src = resolveSafePath(inputPath);
       const dst = destination ? resolveSafePath(destination) : undefined;
 
-      const sensitive =
-        policy.protectSensitivePaths &&
-        (isSensitivePath(src) || (dst ? isSensitivePath(dst) : false));
+      const srcCheck = classifyFilesystemPath(src, policy);
+      const dstCheck = dst ? classifyFilesystemPath(dst, policy) : { tier: "allowed" as const };
+      const blockedCheck = srcCheck.tier === "blocked" ? srcCheck : dstCheck;
 
       let tier: RiskTier;
-      if (sensitive) {
+      if (blockedCheck.tier === "blocked") {
         tier = "blocked";
       } else if (operation === "move" || operation === "delete") {
         tier = "elevated";
       } else {
-        const srcAllowed = isPathInAllowedRoots(src, policy.allowedRoots);
-        const dstAllowed = dst ? isPathInAllowedRoots(dst, policy.allowedRoots) : true;
-        tier = srcAllowed && dstAllowed ? "safe_write" : "elevated";
+        tier = "safe_write";
       }
 
       const summary = dst ? `${operation} ${src} -> ${dst}` : `${operation} ${src}`;
@@ -436,7 +442,7 @@ export function registerFilesystemTools(server: McpServer): void {
           tool: "file_ops",
           summary,
           tier,
-          blockReason: sensitive ? `Operation touches protected sensitive path` : undefined,
+          blockReason: blockedCheck.reason,
           context: { clientId: extra.authInfo?.clientId },
         },
         async () => {
@@ -518,15 +524,15 @@ export function registerFilesystemTools(server: McpServer): void {
     async ({ path: inputPath, maxWidth, openInPreview, copyToClipboard, analyze }, extra) => {
       const policy = loadPolicy();
       const target = resolveSafePath(inputPath);
-      const blocked = policy.protectSensitivePaths && isSensitivePath(target);
-      const tier: RiskTier = blocked ? "blocked" : "read";
+      const check = classifyFilesystemPath(target, policy);
+      const tier: RiskTier = check.tier === "blocked" ? "blocked" : "read";
 
       return runAuthorizedTool(
         {
           tool: "read_image",
           summary: `Read local image ${target}${copyToClipboard ? " (copy to clipboard)" : ""}${openInPreview ? " (open in Preview)" : ""}`,
           tier,
-          blockReason: blocked ? `Access to protected sensitive path is blocked: ${target}` : undefined,
+          blockReason: check.reason,
           context: { clientId: extra.authInfo?.clientId },
         },
         async () => {

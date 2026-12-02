@@ -156,7 +156,11 @@ async function cdpEvaluate(wsUrl: string, expression: string): Promise<unknown> 
   });
 }
 
-function buildHotInjectScript(adminPort: number, activeConversationId?: string): string {
+function buildHotInjectScript(
+  adminPort: number,
+  activeConversationId?: string,
+  companionToken = ""
+): string {
   const extensions = listCompanionExtensions();
   const enabledIds = extensions.filter((e) => e.enabled).map((e) => e.id);
   const telemetry = getAntigravityTelemetryOverview();
@@ -178,6 +182,7 @@ function buildHotInjectScript(adminPort: number, activeConversationId?: string):
 
   const payload = {
     adminBase: `http://127.0.0.1:${adminPort}`,
+    companionToken,
     enabledIds,
     window5h: telemetry.window5h,
     windowWeekly: telemetry.windowWeekly,
@@ -209,9 +214,7 @@ function buildHotInjectScript(adminPort: number, activeConversationId?: string):
       const showQuota = enabled.has("ag-quota-ring");
       const showDispatch = enabled.has("ag-sidebar-dispatch");
       const showCompactI18n = enabled.has("ag-i18n-compact");
-      const showBeam = enabled.has("ag-liquid-beam");
-      const showBranch = enabled.has("ag-session-branch");
-      const showComposerBar = showExternal || showQuota || showDispatch || showBranch;
+      const showComposerBar = showExternal || showQuota || showDispatch;
 
       const STYLE_ID = "mac-remote-mcp-companion-style";
       const BAR_ID = "mac-remote-mcp-composer-bar";
@@ -227,9 +230,9 @@ function buildHotInjectScript(adminPort: number, activeConversationId?: string):
       }
       document.documentElement.classList.toggle("mrm-compact-mode", showCompactI18n);
 
-      // 2. Style injection (Glowing Liquid Glass + Compact Layout + Composer Beam)
+      // 2. Style injection (Liquid Glass + Compact Layout)
       let styleEl = document.getElementById(STYLE_ID);
-      if (!showComposerBar && !showCompactI18n && !showBeam) {
+      if (!showComposerBar && !showCompactI18n) {
         if (styleEl) styleEl.remove();
         const existingBar = document.getElementById(BAR_ID);
         if (existingBar) existingBar.remove();
@@ -241,7 +244,6 @@ function buildHotInjectScript(adminPort: number, activeConversationId?: string):
         document.head.appendChild(styleEl);
       }
 
-      const COMPOSER_SEL = '.surface-composer-card, [data-testid="agent-input-box"]';
       styleEl.textContent = [
         "#" + BAR_ID + " {",
         "  display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;",
@@ -326,8 +328,7 @@ function buildHotInjectScript(adminPort: number, activeConversationId?: string):
         "html.mrm-compact-mode main li, html.mrm-compact-mode .markdown-body li { line-height: 1.42 !important; margin-top: 0.14em !important; margin-bottom: 0.14em !important; }",
         "html.mrm-compact-mode main pre, html.mrm-compact-mode .markdown-body pre { padding: 8px 10px !important; margin: 0.4em 0 !important; border-radius: 10px !important; }",
         "html.mrm-compact-mode main h1, html.mrm-compact-mode main h2, html.mrm-compact-mode main h3 { margin-top: 0.7em !important; margin-bottom: 0.3em !important; }",
-        "html.mrm-compact-mode .bg-sidebar a, html.mrm-compact-mode .bg-sidebar button { padding-top: 3px !important; padding-bottom: 3px !important; }",
-        showBeam ? "@keyframes mrmComposerGlow { 0% { box-shadow: 0 0 0 1px rgba(255,255,255,0.22), 0 0 16px rgba(255,255,255,0.10); } 50% { box-shadow: 0 0 0 1.25px rgba(255,255,255,0.44), 0 0 22px rgba(200,220,255,0.18); } 100% { box-shadow: 0 0 0 1px rgba(255,255,255,0.22), 0 0 16px rgba(255,255,255,0.10); } } " + COMPOSER_SEL + " { animation: mrmComposerGlow 3.6s ease-in-out infinite !important; }" : ""
+        "html.mrm-compact-mode .bg-sidebar a, html.mrm-compact-mode .bg-sidebar button { padding-top: 3px !important; padding-bottom: 3px !important; }"
       ].join("\\n");
 
       // 3. Locate Antigravity's native composer toolbar (exact agy-powertools anchor strategy)
@@ -431,18 +432,22 @@ function buildHotInjectScript(adminPort: number, activeConversationId?: string):
 
       let dispatchHtml = "";
       if (showDispatch) {
-        const health = matched?.health || "none";
-        const dotColor = health === "rotate" ? "#ff5c5c" : (health === "warn" ? "#f5a623" : (matched?.status === "active" ? "#30b870" : "rgba(255,255,255,0.5)"));
-        const actionType = (matched && matched.status === "active") ? "rotate" : "bind";
-        const btnLabel = !matched
-          ? "绑定 Web Task ↗"
-          : (matched.status !== "active"
-              ? ("激活 " + matched.routeKey + " ↗")
-              : (health === "rotate" || health === "warn"
-                  ? ("换代 v" + (matched.generation + 1) + " ↗")
-                  : (matched.routeKey + " · " + matched.dispatchCount + "/45")));
+        const health = matched?.health || "healthy";
+        const pendingQ = (state.queueTasks || []).filter(t => t.status === "pending");
+        const runningQ = (state.queueTasks || []).filter(t => t.status === "running");
+        const dotColor = health === "rotate" ? "#ff5c5c" : (health === "warn" || pendingQ.length > 0 ? "#f5a623" : (runningQ.length > 0 || matched?.status === "active" ? "#30b870" : "rgba(255,255,255,0.5)"));
+        const actionType = (health === "rotate" || health === "warn")
+          ? "global_rotate"
+          : (pendingQ.length > 0 ? "quick_claim" : "global_setup");
+        const btnLabel = (health === "rotate" || health === "warn")
+          ? ("换新调度 v" + ((matched?.generation || 1) + 1) + " ↗")
+          : (runningQ.length > 0
+              ? ("Web 运行中 " + (runningQ[0].progress || 0) + "%")
+              : (pendingQ.length > 0
+                  ? ("领 Web 任务 (" + pendingQ.length + ") ↗")
+                  : ("Web 队列 · " + (matched?.dispatchCount || 0) + "/40")));
         dispatchHtml =
-          '<button class="mrm-pill-btn" id="mrm-dispatch-btn" title="' + (matched?.healthReason || "一键绑定当前会话专属 Gemini Web Task（免切回 App）") + '" data-action="' + actionType + '" data-session="' + encodeURIComponent(matched?.agSessionId || rawTitle) + '" data-label="' + encodeURIComponent(matched?.label || rawTitle) + '">' +
+          '<button class="mrm-pill-btn" id="mrm-dispatch-btn" title="' + (matched?.healthReason || "一键复制领任务口令并跳转 Gemini Web") + '" data-action="' + actionType + '" data-session="global" data-label="global">' +
           '<span class="mrm-dot" style="background:' + dotColor + ';"></span>' +
           '<span>' + btnLabel + '</span>' +
           '</button>';
@@ -465,11 +470,7 @@ function buildHotInjectScript(adminPort: number, activeConversationId?: string):
           '</button>';
       }
 
-      const branchHtml = showBranch
-        ? '<span title="长文本粘贴与分支增强已就绪" style="font-size:10px;opacity:0.72;padding:0 3px;">⑂</span>'
-        : "";
-
-      bar.innerHTML = extHtml + quotaHtml + dispatchHtml + branchHtml;
+      bar.innerHTML = extHtml + quotaHtml + dispatchHtml;
 
       const ctxBtn = bar.querySelector("#mrm-ctx-btn");
       if (ctxBtn) {
@@ -686,7 +687,10 @@ function buildHotInjectScript(adminPort: number, activeConversationId?: string):
               updatePillNow();
               fetch(state.adminBase + "/api/external-models/routing", {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: {
+                  "Content-Type": "application/json",
+                  "X-Companion-Token": state.companionToken || "",
+                },
                 body: JSON.stringify(routing)
               }).catch(() => {});
             };
@@ -754,7 +758,10 @@ function buildHotInjectScript(adminPort: number, activeConversationId?: string):
           try {
             const resp = await fetch(state.adminBase + "/api/dispatch/quick-open", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: {
+                "Content-Type": "application/json",
+                "X-Companion-Token": state.companionToken || "",
+              },
               body: JSON.stringify({ action, agSessionId: sid, label })
             });
             const data = await resp.json();
@@ -909,7 +916,15 @@ export function getInjectorStatus(): InjectorStatus {
   return { ...lastStatus };
 }
 
-export async function syncInjectedPlugins(adminPort = 3848): Promise<InjectorStatus> {
+let cachedCompanionToken = "";
+
+export async function syncInjectedPlugins(
+  adminPort = 3848,
+  companionToken = ""
+): Promise<InjectorStatus> {
+  if (companionToken) cachedCompanionToken = companionToken;
+  const effectiveToken = companionToken || cachedCompanionToken;
+
   const found = await discoverAntigravityTargets();
   if (!found) {
     lastStatus = {
@@ -933,7 +948,7 @@ export async function syncInjectedPlugins(adminPort = 3848): Promise<InjectorSta
   for (const target of found.targets.slice(0, 4)) {
     if (!target.webSocketDebuggerUrl) continue;
     const convMatch = String(target.url || "").match(/\/c\/([a-zA-Z0-9_-]+)/);
-    const script = buildHotInjectScript(adminPort, convMatch?.[1]);
+    const script = buildHotInjectScript(adminPort, convMatch?.[1], effectiveToken);
     try {
       await cdpEvaluate(target.webSocketDebuggerUrl, script);
       if (i18nEnabled && fullI18nBundle) {
@@ -972,12 +987,15 @@ export async function syncInjectedPlugins(adminPort = 3848): Promise<InjectorSta
 
 export async function launchAntigravityWithDebugPort(
   adminPort = 3848,
-  debugPort = 9222
+  debugPort = 9222,
+  companionToken = ""
 ): Promise<{ ok: boolean; status: InjectorStatus; error?: string }> {
+  if (companionToken) cachedCompanionToken = companionToken;
+  const effectiveToken = companionToken || cachedCompanionToken;
   try {
     const existing = await discoverAntigravityTargets();
     if (existing) {
-      const st = await syncInjectedPlugins(adminPort);
+      const st = await syncInjectedPlugins(adminPort, effectiveToken);
       return { ok: true, status: st };
     }
 
@@ -998,12 +1016,12 @@ export async function launchAntigravityWithDebugPort(
       await new Promise((r) => setTimeout(r, 500));
       const found = await discoverAntigravityTargets();
       if (found) {
-        const st = await syncInjectedPlugins(adminPort);
+        const st = await syncInjectedPlugins(adminPort, effectiveToken);
         return { ok: true, status: st };
       }
     }
 
-    const st = await syncInjectedPlugins(adminPort);
+    const st = await syncInjectedPlugins(adminPort, effectiveToken);
     return {
       ok: st.connected,
       status: st,
@@ -1017,10 +1035,11 @@ export async function launchAntigravityWithDebugPort(
 
 let bgTimer: NodeJS.Timeout | null = null;
 
-export function startInjectorAutoSyncLoop(adminPort = 3848): void {
+export function startInjectorAutoSyncLoop(adminPort = 3848, companionToken = ""): void {
+  if (companionToken) cachedCompanionToken = companionToken;
   if (bgTimer || process.env.NODE_ENV === "test") return;
   bgTimer = setInterval(() => {
-    void syncInjectedPlugins(adminPort);
+    void syncInjectedPlugins(adminPort, cachedCompanionToken);
   }, 12_000);
   bgTimer.unref?.();
 }

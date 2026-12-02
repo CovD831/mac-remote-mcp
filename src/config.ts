@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { atomicWriteFileSync, atomicWriteJsonSync, withFileLockSync } from "./file-lock.js";
 import { ApprovalMode, AuditEntry, PolicyConfig, ServerConfig, ToolGroup, TunnelConfig } from "./types.js";
 
 const VALID_TOOL_GROUPS = new Set<ToolGroup>(["shell", "gui", "applescript", "file_write"]);
@@ -45,6 +46,50 @@ export function getOAuthStorePath(): string {
 
 export function getTunnelPath(): string {
   return path.join(getDataDir(), "tunnel.json");
+}
+
+export function getAdminTokenPath(): string {
+  return path.join(getDataDir(), "admin.token");
+}
+
+let activeAdminPort = Number(process.env.ADMIN_PORT || 3848);
+
+export function setActiveAdminPort(port: number): void {
+  if (Number.isFinite(port) && port > 0) {
+    activeAdminPort = Math.floor(port);
+  }
+}
+
+export function getActiveAdminPort(): number {
+  return activeAdminPort;
+}
+
+export function writeAdminToken(token: string): void {
+  ensureDataDir();
+  atomicWriteFileSync(getAdminTokenPath(), token.trim() + "\n", 0o600);
+}
+
+export function readAdminToken(): string {
+  const tokenPath = getAdminTokenPath();
+  if (!fs.existsSync(tokenPath)) return "";
+  try {
+    return fs.readFileSync(tokenPath, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function removeAdminTokenIfMatch(token: string): void {
+  const tokenPath = getAdminTokenPath();
+  if (!fs.existsSync(tokenPath)) return;
+  try {
+    const current = fs.readFileSync(tokenPath, "utf8").trim();
+    if (current === token.trim()) {
+      fs.unlinkSync(tokenPath);
+    }
+  } catch {
+    // ignore
+  }
 }
 
 export function loadTunnelConfig(): TunnelConfig | null {
@@ -103,14 +148,7 @@ export function ensureDataDir(): void {
 
 function writeJsonSecure(filePath: string, data: unknown): void {
   ensureDataDir();
-  const tmpPath = `${filePath}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
-  try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {
-    // ignore
-  }
+  atomicWriteJsonSync(filePath, data, 0o600);
 }
 
 function defaultAllowedRoots(): string[] {
@@ -205,52 +243,54 @@ export function loadPolicy(): PolicyConfig {
 }
 
 export function updatePolicy(patch: Partial<Omit<PolicyConfig, "updatedAt">>): PolicyConfig {
-  const current = loadPolicy();
-  const nextMode: ApprovalMode =
-    patch.approvalMode === "strict" || patch.approvalMode === "auto" || patch.approvalMode === "turbo"
-      ? patch.approvalMode
-      : current.approvalMode;
+  return withFileLockSync(getPolicyPath(), () => {
+    const current = loadPolicy();
+    const nextMode: ApprovalMode =
+      patch.approvalMode === "strict" || patch.approvalMode === "auto" || patch.approvalMode === "turbo"
+        ? patch.approvalMode
+        : current.approvalMode;
 
-  const nextRoots = Array.isArray(patch.allowedRoots)
-    ? patch.allowedRoots.map((r) => r.trim()).filter(Boolean)
-    : current.allowedRoots;
+    const nextRoots = Array.isArray(patch.allowedRoots)
+      ? patch.allowedRoots.map((r) => r.trim()).filter(Boolean)
+      : current.allowedRoots;
 
-  const updated: PolicyConfig = {
-    approvalMode: nextMode,
-    paused: typeof patch.paused === "boolean" ? patch.paused : current.paused,
-    allowedRoots: nextRoots.length > 0 ? nextRoots : current.allowedRoots,
-    protectSensitivePaths:
-      typeof patch.protectSensitivePaths === "boolean"
-        ? patch.protectSensitivePaths
-        : current.protectSensitivePaths,
-    blockCatastrophicCommands:
-      typeof patch.blockCatastrophicCommands === "boolean"
-        ? patch.blockCatastrophicCommands
-        : current.blockCatastrophicCommands,
-    dialogTimeoutSeconds:
-      typeof patch.dialogTimeoutSeconds === "number" && Number.isFinite(patch.dialogTimeoutSeconds)
-        ? Math.max(10, Math.min(300, Math.round(patch.dialogTimeoutSeconds)))
-        : current.dialogTimeoutSeconds,
-    disabledToolGroups:
-      patch.disabledToolGroups !== undefined
-        ? normalizeToolGroups(patch.disabledToolGroups)
-        : current.disabledToolGroups,
-    tempMediaEnabled:
-      typeof patch.tempMediaEnabled === "boolean"
-        ? patch.tempMediaEnabled
-        : current.tempMediaEnabled,
-    tempMediaTtlSeconds:
-      typeof patch.tempMediaTtlSeconds === "number" && Number.isFinite(patch.tempMediaTtlSeconds)
-        ? Math.max(30, Math.min(1800, Math.round(patch.tempMediaTtlSeconds)))
-        : current.tempMediaTtlSeconds,
-    tempMediaMaxItems:
-      typeof patch.tempMediaMaxItems === "number" && Number.isFinite(patch.tempMediaMaxItems)
-        ? Math.max(5, Math.min(100, Math.round(patch.tempMediaMaxItems)))
-        : current.tempMediaMaxItems,
-    updatedAt: new Date().toISOString(),
-  };
-  writeJsonSecure(getPolicyPath(), updated);
-  return updated;
+    const updated: PolicyConfig = {
+      approvalMode: nextMode,
+      paused: typeof patch.paused === "boolean" ? patch.paused : current.paused,
+      allowedRoots: nextRoots.length > 0 ? nextRoots : current.allowedRoots,
+      protectSensitivePaths:
+        typeof patch.protectSensitivePaths === "boolean"
+          ? patch.protectSensitivePaths
+          : current.protectSensitivePaths,
+      blockCatastrophicCommands:
+        typeof patch.blockCatastrophicCommands === "boolean"
+          ? patch.blockCatastrophicCommands
+          : current.blockCatastrophicCommands,
+      dialogTimeoutSeconds:
+        typeof patch.dialogTimeoutSeconds === "number" && Number.isFinite(patch.dialogTimeoutSeconds)
+          ? Math.max(10, Math.min(300, Math.round(patch.dialogTimeoutSeconds)))
+          : current.dialogTimeoutSeconds,
+      disabledToolGroups:
+        patch.disabledToolGroups !== undefined
+          ? normalizeToolGroups(patch.disabledToolGroups)
+          : current.disabledToolGroups,
+      tempMediaEnabled:
+        typeof patch.tempMediaEnabled === "boolean"
+          ? patch.tempMediaEnabled
+          : current.tempMediaEnabled,
+      tempMediaTtlSeconds:
+        typeof patch.tempMediaTtlSeconds === "number" && Number.isFinite(patch.tempMediaTtlSeconds)
+          ? Math.max(30, Math.min(1800, Math.round(patch.tempMediaTtlSeconds)))
+          : current.tempMediaTtlSeconds,
+      tempMediaMaxItems:
+        typeof patch.tempMediaMaxItems === "number" && Number.isFinite(patch.tempMediaMaxItems)
+          ? Math.max(5, Math.min(100, Math.round(patch.tempMediaMaxItems)))
+          : current.tempMediaMaxItems,
+      updatedAt: new Date().toISOString(),
+    };
+    writeJsonSecure(getPolicyPath(), updated);
+    return updated;
+  });
 }
 
 export function appendAudit(entry: AuditEntry): void {

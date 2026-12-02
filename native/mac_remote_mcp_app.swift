@@ -1044,6 +1044,36 @@ final class MCPStore: ObservableObject {
 
     private let adminBase = "http://127.0.0.1:3848"
     private var timer: Timer?
+
+    private func resolveDataDir() -> String {
+        if let envDir = ProcessInfo.processInfo.environment["MAC_REMOTE_MCP_DATA_DIR"], !envDir.isEmpty {
+            return envDir
+        }
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "MacRemoteMCPProjectRoot") as? String,
+           !configured.isEmpty {
+            return configured + "/data"
+        }
+        return NSHomeDirectory() + "/Documents/flow/mac-remote-mcp/data"
+    }
+
+    private func readAdminToken() -> String {
+        let tokenPath = resolveDataDir() + "/admin.token"
+        guard let raw = try? String(contentsOfFile: tokenPath, encoding: .utf8) else {
+            return ""
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func makeAdminRequest(url: URL, method: String = "GET", timeout: TimeInterval = 5.0) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        let token = readAdminToken()
+        if !token.isEmpty {
+            req.setValue(token, forHTTPHeaderField: "X-Admin-Token")
+        }
+        return req
+    }
     private var toastWork: DispatchWorkItem?
     private var lastTunnelProbeAt: Date = .distantPast
     private var lastAutoRecoverAt: Date = .distantPast
@@ -1173,8 +1203,7 @@ final class MCPStore: ObservableObject {
 
     func refresh(force: Bool = false) {
         guard let url = URL(string: "\(adminBase)/api/state") else { return }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 2.0
+        let req = makeAdminRequest(url: url, method: "GET", timeout: 2.0)
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             guard let self, let data,
                   let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
@@ -1305,11 +1334,9 @@ final class MCPStore: ObservableObject {
     func postJSON(_ path: String, body: [String: Any], completion: ((Bool, [String: Any]) -> Void)? = nil) {
         guard let url = URL(string: "\(adminBase)\(path)"),
               let data = try? JSONSerialization.data(withJSONObject: body) else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
+        var req = makeAdminRequest(url: url, method: "POST", timeout: 15.0)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = data
-        req.timeoutInterval = 15.0
         URLSession.shared.dataTask(with: req) { [weak self] respData, resp, err in
             let ok = (resp as? HTTPURLResponse)?.statusCode ?? 500 < 300
             let json = (respData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
@@ -1797,8 +1824,7 @@ final class MCPStore: ObservableObject {
     func refreshTelemetry() {
         lastTelemetryFetchAt = Date()
         guard let url = URL(string: "\(adminBase)/api/telemetry/overview") else { return }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 4.0
+        let req = makeAdminRequest(url: url, method: "GET", timeout: 4.0)
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             guard let self, let data,
                   let http = resp as? HTTPURLResponse, http.statusCode == 200,
@@ -1818,8 +1844,7 @@ final class MCPStore: ObservableObject {
         guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "\(adminBase)/api/telemetry/search?q=\(encoded)&limit=12") else { return }
         searchingTranscripts = true
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 5.0
+        let req = makeAdminRequest(url: url, method: "GET", timeout: 5.0)
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             DispatchQueue.main.async { self?.searchingTranscripts = false }
             guard let self, let data,
@@ -5508,7 +5533,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func ensureBackendRunning(completion: @escaping () -> Void) {
-        guard let url = URL(string: "http://127.0.0.1:3848/api/state") else { completion(); return }
+        guard let url = URL(string: "http://127.0.0.1:3848/api/health") else { completion(); return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 1.0
         URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
@@ -5545,7 +5570,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.global().async {
             for _ in 0..<16 {
                 Thread.sleep(forTimeInterval: 0.25)
-                if let u = URL(string: "http://127.0.0.1:3848/api/state"),
+                if let u = URL(string: "http://127.0.0.1:3848/api/health"),
                    let _ = try? Data(contentsOf: u) {
                     break
                 }

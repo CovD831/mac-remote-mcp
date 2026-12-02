@@ -6,7 +6,9 @@ import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ensureDataDir, getDataDir, loadPolicy } from "../config.js";
+import { atomicWriteFileSync, atomicWriteJsonSync, withFileLockSync } from "../file-lock.js";
 import {
+  isPathInAllowedRoots,
   isSensitivePath,
   resolveSafePath,
   runAuthorizedTool,
@@ -137,7 +139,7 @@ function dedupeProjectList(records: ProjectRecord[]): { list: ProjectRecord[]; c
   return { list: result, changed };
 }
 
-function loadProjectIndex(): ProjectRecord[] {
+function loadProjectIndexUnlocked(): ProjectRecord[] {
   const p = getProjectsIndexPath();
   if (!fs.existsSync(p)) return [];
   try {
@@ -153,23 +155,41 @@ function loadProjectIndex(): ProjectRecord[] {
   }
 }
 
+function loadProjectIndex(): ProjectRecord[] {
+  const p = getProjectsIndexPath();
+  if (!fs.existsSync(p)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+    if (!Array.isArray(parsed)) return [];
+    const { list, changed } = dedupeProjectList(parsed as ProjectRecord[]);
+    if (changed) {
+      withFileLockSync(p, () => {
+        const latest = loadProjectIndexUnlocked();
+        saveProjectIndex(latest);
+      });
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}
+
 function saveProjectIndex(records: ProjectRecord[]): void {
   ensureDataDir();
-  const p = getProjectsIndexPath();
-  const tmp = `${p}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(records, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(tmp, p);
+  atomicWriteJsonSync(getProjectsIndexPath(), records, 0o600);
 }
 
 function upsertProjectRecord(record: ProjectRecord): void {
-  const list = loadProjectIndex();
-  const idx = list.findIndex((r) => isSameProject(r, record));
-  if (idx >= 0) {
-    list[idx] = mergeProjectRecords(list[idx], record);
-  } else {
-    list.unshift(record);
-  }
-  saveProjectIndex(list);
+  withFileLockSync(getProjectsIndexPath(), () => {
+    const list = loadProjectIndexUnlocked();
+    const idx = list.findIndex((r) => isSameProject(r, record));
+    if (idx >= 0) {
+      list[idx] = mergeProjectRecords(list[idx], record);
+    } else {
+      list.unshift(record);
+    }
+    saveProjectIndex(list);
+  });
 }
 
 function discoverProjectsInAllowedRoots(allowedRoots: string[]): Array<{ name: string; path: string; markers: string[] }> {
@@ -349,11 +369,13 @@ export function addWorkspaceFromAdmin(inputPath: string, name?: string, aliases?
 }
 
 export function removeWorkspaceFromAdmin(idOrPath: string): boolean {
-  const list = loadProjectIndex();
-  const next = list.filter((r) => r.id !== idOrPath && r.path !== idOrPath);
-  if (next.length === list.length) return false;
-  saveProjectIndex(next);
-  return true;
+  return withFileLockSync(getProjectsIndexPath(), () => {
+    const list = loadProjectIndexUnlocked();
+    const next = list.filter((r) => r.id !== idOrPath && r.path !== idOrPath);
+    if (next.length === list.length) return false;
+    saveProjectIndex(next);
+    return true;
+  });
 }
 
 export function addWorkspaceChatFromAdmin(projectId: string, title: string, url: string): ProjectChatLink {
@@ -362,39 +384,43 @@ export function addWorkspaceChatFromAdmin(projectId: string, title: string, url:
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error("仅支持 http/https 对话链接");
   }
-  const list = loadProjectIndex();
-  const idx = list.findIndex((r) => r.id === projectId);
-  if (idx < 0) throw new Error("未找到对应工作区");
-  const prevChats = list[idx].chats || [];
-  const existing = prevChats.find((c) => c.url === cleanUrl);
-  if (existing) {
-    return existing;
-  }
-  const item: ProjectChatLink = {
-    id: crypto.randomBytes(4).toString("hex"),
-    title: title.trim() || "Gemini 对话",
-    url: cleanUrl,
-    addedAt: new Date().toISOString(),
-  };
-  list[idx] = {
-    ...list[idx],
-    chats: [item, ...prevChats],
-    updatedAt: new Date().toISOString(),
-  };
-  saveProjectIndex(list);
-  return item;
+  return withFileLockSync(getProjectsIndexPath(), () => {
+    const list = loadProjectIndexUnlocked();
+    const idx = list.findIndex((r) => r.id === projectId);
+    if (idx < 0) throw new Error("未找到对应工作区");
+    const prevChats = list[idx].chats || [];
+    const existing = prevChats.find((c) => c.url === cleanUrl);
+    if (existing) {
+      return existing;
+    }
+    const item: ProjectChatLink = {
+      id: crypto.randomBytes(4).toString("hex"),
+      title: title.trim() || "Gemini 对话",
+      url: cleanUrl,
+      addedAt: new Date().toISOString(),
+    };
+    list[idx] = {
+      ...list[idx],
+      chats: [item, ...prevChats],
+      updatedAt: new Date().toISOString(),
+    };
+    saveProjectIndex(list);
+    return item;
+  });
 }
 
 export function removeWorkspaceChatFromAdmin(projectId: string, chatId: string): boolean {
-  const list = loadProjectIndex();
-  const idx = list.findIndex((r) => r.id === projectId);
-  if (idx < 0) return false;
-  const prev = list[idx].chats || [];
-  const next = prev.filter((c) => c.id !== chatId);
-  if (next.length === prev.length) return false;
-  list[idx] = { ...list[idx], chats: next };
-  saveProjectIndex(list);
-  return true;
+  return withFileLockSync(getProjectsIndexPath(), () => {
+    const list = loadProjectIndexUnlocked();
+    const idx = list.findIndex((r) => r.id === projectId);
+    if (idx < 0) return false;
+    const prev = list[idx].chats || [];
+    const next = prev.filter((c) => c.id !== chatId);
+    if (next.length === prev.length) return false;
+    list[idx] = { ...list[idx], chats: next };
+    saveProjectIndex(list);
+    return true;
+  });
 }
 
 export function registerProjectTools(server: McpServer): void {
@@ -415,18 +441,31 @@ export function registerProjectTools(server: McpServer): void {
     async ({ project }, extra) => {
       const policy = loadPolicy();
       const query = (project || "").trim();
+      const records = loadProjectIndex();
+      const discovered = discoverProjectsInAllowedRoots(policy.allowedRoots);
+      const matched = query ? matchProjectQuery(query, records, discovered) : {};
+
+      let precheckTier: RiskTier = "read";
+      let precheckBlockReason: string | undefined;
+      if (matched.resolvedPath) {
+        if (policy.protectSensitivePaths && isSensitivePath(matched.resolvedPath)) {
+          precheckTier = "blocked";
+          precheckBlockReason = `Access to protected sensitive path is blocked: ${matched.resolvedPath}`;
+        } else if (!matched.record && !isPathInAllowedRoots(matched.resolvedPath, policy.allowedRoots)) {
+          precheckTier = "blocked";
+          precheckBlockReason = `Access outside allowedRoots is blocked: ${matched.resolvedPath}. Add this directory to allowedRoots in Mac Remote MCP local settings.`;
+        }
+      }
 
       return runAuthorizedTool(
         {
           tool: "get_project_context",
           summary: query ? `Load project context for '${query}'` : "List local projects & handoffs",
-          tier: "read",
+          tier: precheckTier,
+          blockReason: precheckBlockReason,
           context: { clientId: extra.authInfo?.clientId },
         },
         async () => {
-          const records = loadProjectIndex();
-          const discovered = discoverProjectsInAllowedRoots(policy.allowedRoots);
-
           if (!query) {
             const registeredPaths = new Set(records.map((r) => r.path));
             const unregistered = discovered.filter((d) => !registeredPaths.has(d.path));
@@ -443,7 +482,6 @@ export function registerProjectTools(server: McpServer): void {
             );
           }
 
-          const matched = matchProjectQuery(query, records, discovered);
           if (!matched.resolvedPath) {
             return textResult(
               JSON.stringify(
@@ -461,9 +499,6 @@ export function registerProjectTools(server: McpServer): void {
           }
 
           const projectDir = matched.resolvedPath;
-          if (policy.protectSensitivePaths && isSensitivePath(projectDir)) {
-            return textResult(`Access to protected sensitive path is blocked: ${projectDir}`, true);
-          }
           if (!fs.existsSync(projectDir)) {
             return textResult(`Project directory not found: ${projectDir}`, true);
           }
@@ -645,7 +680,7 @@ export function registerProjectTools(server: McpServer): void {
             targetFile = path.join(dir, `${projId}.md`);
           }
 
-          fs.writeFileSync(targetFile, markdown, { mode: 0o600 });
+          atomicWriteFileSync(targetFile, markdown, 0o600);
 
           const aliasSet = Array.from(
             new Set([

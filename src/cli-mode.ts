@@ -1,4 +1,4 @@
-import { loadOrInitConfig, loadPolicy, readAudit, updatePolicy } from "./config.js";
+import { loadOrInitConfig, loadPolicy, readAdminToken, readAudit, updatePolicy } from "./config.js";
 import { OAuthStore } from "./oauth.js";
 
 async function main(): Promise<void> {
@@ -8,9 +8,13 @@ async function main(): Promise<void> {
 
   const tryAdminPost = async (path: string, body?: unknown): Promise<unknown | null> => {
     try {
+      const token = readAdminToken();
       const res = await fetch(`${adminBase}${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "X-Admin-Token": token } : {}),
+        },
         body: body ? JSON.stringify(body) : undefined,
       });
       if (!res.ok) {

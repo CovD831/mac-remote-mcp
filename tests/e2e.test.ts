@@ -8,7 +8,11 @@ import http from "node:http";
 import { promisify } from "node:util";
 import { after, before, describe, it } from "node:test";
 import { HELPER_BINARY } from "../src/config.js";
+import { loadExternalModelsStore } from "../src/external-models.js";
+import { withFileLockSync } from "../src/file-lock.js";
 import { startServers } from "../src/index.js";
+import { clearSecretCacheForTests, getSecret } from "../src/keychain.js";
+import { dotStuffSmtpBody, loadQueueNotifyConfig, sendSmtpTrigger } from "../src/queue-notify.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -17,6 +21,9 @@ let tmpDataDir = "";
 let tmpWorkspace = "";
 let mcpBase = "";
 let adminBase = "";
+let adminPort = 0;
+let adminToken = "";
+let companionToken = "";
 let ownerPassphrase = "";
 let staticClientId = "";
 let staticClientSecret = "";
@@ -24,6 +31,12 @@ let stopServers: (() => Promise<void>) | null = null;
 let primaryAccessToken = "";
 let primaryRefreshToken = "";
 let primaryClientId = "";
+
+function adminFetch(reqPath: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set("X-Admin-Token", adminToken);
+  return fetch(`${adminBase}${reqPath}`, { ...init, headers });
+}
 
 function pkcePair(): { verifier: string; challenge: string } {
   const verifier = crypto.randomBytes(32).toString("base64url");
@@ -90,7 +103,7 @@ async function callTool(
 }
 
 async function setAdminPolicy(patch: Record<string, unknown>): Promise<void> {
-  const res = await fetch(`${adminBase}/api/policy`, {
+  const res = await adminFetch("/api/policy", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
@@ -110,6 +123,9 @@ describe("mac-remote-mcp E2E", () => {
     stopServers = srv.close;
     mcpBase = `http://127.0.0.1:${srv.mcpPort}`;
     adminBase = `http://127.0.0.1:${srv.adminPort}`;
+    adminPort = srv.adminPort;
+    adminToken = srv.adminToken;
+    companionToken = srv.companionToken;
     ownerPassphrase = srv.config.ownerPassphrase;
     staticClientId = srv.config.staticClientId;
     staticClientSecret = srv.config.staticClientSecret;
@@ -119,6 +135,7 @@ describe("mac-remote-mcp E2E", () => {
 
   after(async () => {
     delete process.env.MCP_DIALOG_MOCK;
+    clearSecretCacheForTests();
     if (stopServers) await stopServers();
     if (tmpRoot && fs.existsSync(tmpRoot)) {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -165,7 +182,7 @@ describe("mac-remote-mcp E2E", () => {
     assert.equal(oidcRes.status, 200);
   });
 
-  it("3. Supports RFC 7591 DCR with 6+ Google redirect_uris and rejects insecure remote URIs", async () => {
+  it("3. Supports RFC 7591 DCR with 6+ Google redirect_uris and enforces strict redirect_uri allowlist", async () => {
     const badRes = await fetch(`${mcpBase}/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -175,6 +192,26 @@ describe("mac-remote-mcp E2E", () => {
       }),
     });
     assert.equal(badRes.status, 400);
+
+    const badHttpsRes = await fetch(`${mcpBase}/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Bad HTTPS Client",
+        redirect_uris: ["https://evil.example.com/callback"],
+      }),
+    });
+    assert.equal(badHttpsRes.status, 400);
+
+    const { challenge: staticCh } = pkcePair();
+    const evilStaticAuth = new URL(`${mcpBase}/authorize`);
+    evilStaticAuth.searchParams.set("response_type", "code");
+    evilStaticAuth.searchParams.set("client_id", staticClientId);
+    evilStaticAuth.searchParams.set("redirect_uri", "https://evil.googleusercontent.com/r");
+    evilStaticAuth.searchParams.set("code_challenge", staticCh);
+    evilStaticAuth.searchParams.set("code_challenge_method", "S256");
+    const evilStaticRes = await fetch(evilStaticAuth);
+    assert.equal(evilStaticRes.status, 400);
 
     const redirectUris = [
       "https://oauth-redirect.googleusercontent.com/r",
@@ -556,6 +593,54 @@ describe("mac-remote-mcp E2E", () => {
     assert.equal(rmRoot.isError, true);
     assert.match(rmRoot.text, /denied_blocked/);
 
+    // Unified allowedRoots enforcement for BOTH reads and writes in Turbo mode
+    const outsideFile = path.join(tmpRoot, "outside.txt");
+    const outsidePng = path.join(tmpRoot, "outside.png");
+    fs.writeFileSync(outsideFile, "outside-secret\n", "utf8");
+    fs.writeFileSync(outsidePng, "not-read", "utf8");
+
+    const outRead = await callTool("read_file", { path: outsideFile });
+    assert.equal(outRead.isError, true);
+    assert.match(outRead.text, /denied_blocked/);
+
+    const outList = await callTool("list_directory", { path: tmpRoot });
+    assert.equal(outList.isError, true);
+    assert.match(outList.text, /denied_blocked/);
+
+    const outSearch = await callTool("search_files", { rootPath: tmpRoot, pattern: "*" });
+    assert.equal(outSearch.isError, true);
+    assert.match(outSearch.text, /denied_blocked/);
+
+    const outImg = await callTool("read_image", { path: outsidePng });
+    assert.equal(outImg.isError, true);
+    assert.match(outImg.text, /denied_blocked/);
+
+    const outWrite = await callTool("write_file", { path: outsideFile, content: "overwrite" });
+    assert.equal(outWrite.isError, true);
+    assert.match(outWrite.text, /denied_blocked/);
+
+    // Shell guardrails block targeting local admin control plane, admin.token, and Keychain CLI
+    const curlAdmin = await callTool("run_shell", {
+      command: `curl -s http://127.0.0.1:${adminPort}/api/state`,
+      cwd: tmpWorkspace,
+    });
+    assert.equal(curlAdmin.isError, true);
+    assert.match(curlAdmin.text, /denied_blocked/);
+
+    const readAdminTokenShell = await callTool("run_shell", {
+      command: "cat admin.token",
+      cwd: tmpWorkspace,
+    });
+    assert.equal(readAdminTokenShell.isError, true);
+    assert.match(readAdminTokenShell.text, /denied_blocked/);
+
+    const keychainDumpShell = await callTool("run_shell", {
+      command: "security find-generic-password -s com.mac-remote-mcp.secrets -w",
+      cwd: tmpWorkspace,
+    });
+    assert.equal(keychainDumpShell.isError, true);
+    assert.match(keychainDumpShell.text, /denied_blocked/);
+
     // PAUSED MODE
     await setAdminPolicy({ paused: true });
     const pausedRead = await callTool("read_file", { path: testFile });
@@ -569,14 +654,14 @@ describe("mac-remote-mcp E2E", () => {
     await setAdminPolicy({ paused: false, approvalMode: "auto" });
 
     // Audit log recorded calls
-    const auditRes = await fetch(`${adminBase}/api/audit?limit=50`);
+    const auditRes = await adminFetch("/api/audit?limit=50");
     assert.equal(auditRes.status, 200);
     const auditJson = (await auditRes.json()) as { entries: Array<{ tool: string; decision: string }> };
     assert.ok(auditJson.entries.some((e) => e.tool === "run_shell" && e.decision === "denied_blocked"));
     assert.ok(auditJson.entries.some((e) => e.tool === "read_file" && e.decision === "denied_paused"));
   });
 
-  it("8. Protects local Admin UI against DNS rebinding/CSRF and supports revoking all tokens", async () => {
+  it("8. Protects local Admin API with random token, scoped CORS, DNS rebinding/CSRF guards, and revoking all tokens", async () => {
     const adminUrl = new URL(adminBase);
     const rawHttp = (
       method: string,
@@ -603,7 +688,63 @@ describe("mac-remote-mcp E2E", () => {
         req.end();
       });
 
-    const rebindStatus = await rawHttp("GET", "/api/state", { Host: "evil.example.com" });
+    // Unauthenticated requests to /api/* must fail with 401
+    const unauthState = await fetch(`${adminBase}/api/state`);
+    assert.equal(unauthState.status, 401);
+
+    const unauthPolicy = await fetch(`${adminBase}/api/policy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ approvalMode: "turbo" }),
+    });
+    assert.equal(unauthPolicy.status, 401);
+
+    // /api/health is public and exposes no secrets
+    const healthRes = await fetch(`${adminBase}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = (await healthRes.json()) as Record<string, unknown>;
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.credentials, undefined);
+
+    // Arbitrary localhost CORS is blocked (no Access-Control-Allow-Origin header)
+    const corsStateRes = await adminFetch("/api/state", {
+      headers: { Origin: "http://localhost:5173" },
+    });
+    assert.equal(corsStateRes.status, 200);
+    assert.equal(corsStateRes.headers.get("access-control-allow-origin"), null);
+
+    // Companion-scoped token works ONLY on companion routes and is rejected on admin routes
+    const compStateRes = await fetch(`${adminBase}/api/state`, {
+      headers: { "X-Companion-Token": companionToken },
+    });
+    assert.equal(compStateRes.status, 401);
+
+    const compPolicyRes = await fetch(`${adminBase}/api/policy`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Companion-Token": companionToken,
+      },
+      body: JSON.stringify({ approvalMode: "turbo" }),
+    });
+    assert.equal(compPolicyRes.status, 401);
+
+    const compRoutingRes = await fetch(`${adminBase}/api/external-models/routing`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Companion-Token": companionToken,
+        Origin: "https://127.0.0.1:9443",
+      },
+      body: JSON.stringify({ mode: "off" }),
+    });
+    assert.equal(compRoutingRes.status, 200);
+    assert.equal(compRoutingRes.headers.get("access-control-allow-origin"), "https://127.0.0.1:9443");
+
+    const rebindStatus = await rawHttp("GET", "/api/state", {
+      Host: "evil.example.com",
+      "X-Admin-Token": adminToken,
+    });
     assert.equal(rebindStatus, 403);
 
     const csrfStatus = await rawHttp(
@@ -612,17 +753,22 @@ describe("mac-remote-mcp E2E", () => {
       {
         "Content-Type": "application/json",
         Origin: "https://evil.example.com",
+        "X-Admin-Token": adminToken,
       },
       JSON.stringify({ approvalMode: "turbo" })
     );
     assert.equal(csrfStatus, 403);
 
-    const htmlRes = await fetch(`${adminBase}/`);
-    assert.equal(htmlRes.status, 200);
-    assert.match(await htmlRes.text(), /Mac Remote MCP/);
+    // Root returns clean JSON status (no redundant HTML console)
+    const rootRes = await fetch(`${adminBase}/`);
+    assert.equal(rootRes.status, 200);
+    assert.match(rootRes.headers.get("content-type") || "", /application\/json/i);
+    const rootJson = (await rootRes.json()) as { ok: boolean; service: string };
+    assert.equal(rootJson.ok, true);
+    assert.equal(rootJson.service, "mac-remote-mcp-admin");
 
     // Revoke all tokens -> existing Bearer token must immediately return 401
-    const revokeRes = await fetch(`${adminBase}/api/tokens/revoke-all`, { method: "POST" });
+    const revokeRes = await adminFetch("/api/tokens/revoke-all", { method: "POST" });
     assert.equal(revokeRes.status, 200);
 
     const postAfterRevoke = await mcpPost(
@@ -640,18 +786,18 @@ describe("mac-remote-mcp E2E", () => {
     }
   });
 
-  it("10. Async collaboration notify-save-and-test hot-reload, whitespace stripping, and Antigravity skill install", async () => {
+  it("10. Async collaboration Keychain secret storage, SMTP dot-stuffing, header validation, and skill install", async () => {
     // 1. Validation rejects invalid email
-    const badEmailRes = await fetch(`${adminBase}/api/queue/notify-save-and-test`, {
+    const badEmailRes = await adminFetch("/api/queue/notify-save-and-test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ gmailUser: "not-an-email", gmailAppPassword: "fake test password 0000" }),
     });
     assert.equal(badEmailRes.status, 400);
 
-    // 2. Save + test with spaces in 16-char app password -> auto-stripped & hot-reloaded
+    // 2. Save + test with spaces in 16-char app password -> auto-stripped, stored in Keychain, scrubbed from notify.json
     process.env.MCP_NOTIFY_MOCK = "ok";
-    const saveTestRes = await fetch(`${adminBase}/api/queue/notify-save-and-test`, {
+    const saveTestRes = await adminFetch("/api/queue/notify-save-and-test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -674,14 +820,56 @@ describe("mac-remote-mcp E2E", () => {
     assert.equal(saveTestJson.queueNotify.hasAppPassword, true);
     assert.equal(saveTestJson.queueNotify.subjectTag, "[MCP-QUEUE]");
 
-    // Verify stored notify.json stripped spaces cleanly
+    // Verify stored notify.json contains ZERO plaintext password
     const storedNotify = JSON.parse(
       fs.readFileSync(path.join(tmpDataDir, "notify.json"), "utf8")
-    ) as { gmailAppPassword: string };
-    assert.equal(storedNotify.gmailAppPassword, "faketestpassword0000");
+    ) as { senderPassword: string; gmailAppPassword: string; passwordInKeychain?: boolean };
+    assert.equal(storedNotify.senderPassword, "");
+    assert.equal(storedNotify.gmailAppPassword, "");
+    assert.equal(storedNotify.passwordInKeychain, true);
+    assert.equal(loadQueueNotifyConfig().senderPassword, "faketestpassword0000");
 
-    // 3. Re-saving with blank password preserves existing password
-    const preservePassRes = await fetch(`${adminBase}/api/queue/notify-save-and-test`, {
+    // 3. Legacy plaintext migration: writing plaintext to notify.json auto-migrates to Keychain and scrubs file
+    const notifyDiskPath = path.join(tmpDataDir, "notify.json");
+    const rawDisk = JSON.parse(fs.readFileSync(notifyDiskPath, "utf8")) as Record<string, unknown>;
+    rawDisk.senderPassword = "legacy-secret-pass";
+    rawDisk.gmailAppPassword = "legacy-secret-pass";
+    fs.writeFileSync(notifyDiskPath, JSON.stringify(rawDisk, null, 2));
+    const migrated = loadQueueNotifyConfig();
+    assert.equal(migrated.senderPassword, "legacy-secret-pass");
+    const scrubbedDisk = JSON.parse(fs.readFileSync(notifyDiskPath, "utf8")) as {
+      senderPassword: string;
+      gmailAppPassword: string;
+    };
+    assert.equal(scrubbedDisk.senderPassword, "");
+    assert.equal(scrubbedDisk.gmailAppPassword, "");
+
+    // Verify SMTP RFC 5321 dot-stuffing & CRLF header-injection rejection
+    assert.equal(
+      dotStuffSmtpBody("hello\n.dot\n..two\n./file.ts"),
+      "hello\r\n..dot\r\n...two\r\n../file.ts"
+    );
+    await assert.rejects(
+      sendSmtpTrigger({
+        senderEmail: "bad\r\n@gmail.com",
+        senderPassword: "pass",
+        recipientEmail: "ok@gmail.com",
+        subject: "test",
+        body: "body",
+      })
+    );
+    await assert.rejects(
+      sendSmtpTrigger({
+        senderEmail: "ok@gmail.com",
+        senderPassword: "pass",
+        recipientEmail: "bad\n@gmail.com",
+        subject: "test",
+        body: "body",
+      })
+    );
+
+    // 4. Re-saving with blank password preserves existing password in Keychain
+    const preservePassRes = await adminFetch("/api/queue/notify-save-and-test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ gmailUser: "collab.user@gmail.com", gmailAppPassword: "" }),
@@ -691,8 +879,8 @@ describe("mac-remote-mcp E2E", () => {
     assert.equal(preservePassJson.ok, true);
     assert.equal(preservePassJson.tested, true);
 
-    // 4. Hot-reload works immediately when submitting a queue task
-    const submitRes = await fetch(`${adminBase}/api/queue/submit`, {
+    // 5. Hot-reload works immediately when submitting a queue task
+    const submitRes = await adminFetch("/api/queue/submit", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title: "Hot Reload Check", prompt: "Verify trigger email", project: "mac-remote-mcp" }),
@@ -702,9 +890,9 @@ describe("mac-remote-mcp E2E", () => {
     assert.equal(submitJson.ok, true);
     assert.equal(submitJson.emailTriggered, true);
 
-    // 5. SMTP error still reports saved:true, tested:false
+    // 6. SMTP error still reports saved:true, tested:false
     process.env.MCP_NOTIFY_MOCK = "fail";
-    const failRes = await fetch(`${adminBase}/api/queue/notify-save-and-test`, {
+    const failRes = await adminFetch("/api/queue/notify-save-and-test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ gmailUser: "collab.user@gmail.com" }),
@@ -717,8 +905,8 @@ describe("mac-remote-mcp E2E", () => {
     assert.match(failJson.error, /535/);
     delete process.env.MCP_NOTIFY_MOCK;
 
-    // 6. One-click Antigravity skill install endpoint works and /api/state reflects installed=true
-    const installRes = await fetch(`${adminBase}/api/skills/install-antigravity`, {
+    // 7. One-click Antigravity skill install endpoint works and /api/state reflects installed=true
+    const installRes = await adminFetch("/api/skills/install-antigravity", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
@@ -728,7 +916,7 @@ describe("mac-remote-mcp E2E", () => {
     assert.equal(installJson.ok, true);
     assert.equal(installJson.installed, true);
 
-    const stateRes = await fetch(`${adminBase}/api/state`);
+    const stateRes = await adminFetch("/api/state");
     assert.equal(stateRes.status, 200);
     const stateJson = (await stateRes.json()) as {
       environment: { antigravitySkillInstalled: boolean };
@@ -743,7 +931,7 @@ describe("mac-remote-mcp E2E", () => {
     fs.mkdirSync(fakeDriveRoot, { recursive: true });
 
     // 1. Configure Drive route (hybrid) -> creates inbox/outbox/archive
-    const cfgRes = await fetch(`${adminBase}/api/queue/drive-config`, {
+    const cfgRes = await adminFetch("/api/queue/drive-config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ mode: "drive", driveRoot: fakeDriveRoot }),
@@ -760,7 +948,7 @@ describe("mac-remote-mcp E2E", () => {
     assert.ok(fs.existsSync(cfgJson.driveBridge.outboxDir));
 
     // 2. Submit task -> exported to Drive inbox/<taskId>.md
-    const submitRes = await fetch(`${adminBase}/api/queue/submit`, {
+    const submitRes = await adminFetch("/api/queue/submit", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -797,7 +985,7 @@ describe("mac-remote-mcp E2E", () => {
     );
 
     // 4. Poll /api/queue -> auto-completes local task & archives inbox file
-    const qRes = await fetch(`${adminBase}/api/queue`);
+    const qRes = await adminFetch("/api/queue");
     assert.equal(qRes.status, 200);
     const qJson = (await qRes.json()) as {
       ok: boolean;
@@ -812,16 +1000,31 @@ describe("mac-remote-mcp E2E", () => {
     assert.ok(!fs.existsSync(submitJson.driveFilePath), "Expected inbox file to be archived after completion");
   });
 
-  it("12. Session dispatch dual-mode risk gate, v1->v2 rotation, telemetry overview, and extensions toggle", async () => {
-    // 1. Default mode is safe_semi_auto
-    const d0Res = await fetch(`${adminBase}/api/dispatch`);
+  it("12. Single global dispatch mode, rotation, quick-claim, telemetry overview, and 4 real extensions", async () => {
+    // 1. Default mode is safe_semi_auto and global dispatcher uses 30/40 thresholds
+    const d0Res = await adminFetch("/api/dispatch");
     assert.equal(d0Res.status, 200);
-    const d0 = (await d0Res.json()) as { ok: boolean; dispatchMode: string; experimentalRiskAccepted: boolean };
+    const d0 = (await d0Res.json()) as {
+      ok: boolean;
+      dispatchMode: string;
+      experimentalRiskAccepted: boolean;
+      global: {
+        generation: number;
+        warnThreshold: number;
+        rotateThreshold: number;
+        quickClaimPrompt: string;
+        wakeupPrompt: string;
+      };
+    };
     assert.equal(d0.ok, true);
     assert.equal(d0.dispatchMode, "safe_semi_auto");
+    assert.equal(d0.global.warnThreshold, 30);
+    assert.equal(d0.global.rotateThreshold, 40);
+    assert.ok(d0.global.quickClaimPrompt.length > 10);
+    assert.match(d0.global.wakeupPrompt, /queue_register_dispatcher/);
 
     // 2. Rejects experimental_auto without explicit riskAccepted
-    const rejectRes = await fetch(`${adminBase}/api/dispatch/mode`, {
+    const rejectRes = await adminFetch("/api/dispatch/mode", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ mode: "experimental_auto" }),
@@ -829,7 +1032,7 @@ describe("mac-remote-mcp E2E", () => {
     assert.equal(rejectRes.status, 400);
 
     // 3. Accepts experimental_auto with riskAccepted=true, then switches back to safe_semi_auto
-    const acceptRes = await fetch(`${adminBase}/api/dispatch/mode`, {
+    const acceptRes = await adminFetch("/api/dispatch/mode", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ mode: "experimental_auto", riskAccepted: true }),
@@ -838,52 +1041,59 @@ describe("mac-remote-mcp E2E", () => {
     const accJson = (await acceptRes.json()) as { ok: boolean; dispatchMode: string };
     assert.equal(accJson.dispatchMode, "experimental_auto");
 
-    await fetch(`${adminBase}/api/dispatch/mode`, {
+    await adminFetch("/api/dispatch/mode", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ mode: "safe_semi_auto" }),
     });
 
-    // 4. Bind session -> v1, then rotate -> v2
-    const bindRes = await fetch(`${adminBase}/api/dispatch/bind`, {
+    // 4. Global rotate increments generation and resets dispatchCount
+    const prevGen = d0.global.generation;
+    const rotRes = await adminFetch("/api/dispatch/global/rotate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agSessionId: "sess-nuist-01", label: "南信 3DGS" }),
-    });
-    assert.equal(bindRes.status, 200);
-    const bindJson = (await bindRes.json()) as {
-      ok: boolean;
-      record: { routeKey: string; generation: number; health: string };
-      wakeupPrompt: string;
-    };
-    assert.equal(bindJson.ok, true);
-    assert.equal(bindJson.record.generation, 1);
-    assert.match(bindJson.record.routeKey, /-v1$/);
-    assert.match(bindJson.wakeupPrompt, /queue_register_dispatcher/);
-
-    const rotRes = await fetch(`${adminBase}/api/dispatch/rotate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agSessionId: "sess-nuist-01" }),
+      body: JSON.stringify({}),
     });
     assert.equal(rotRes.status, 200);
     const rotJson = (await rotRes.json()) as {
       ok: boolean;
-      record: { routeKey: string; generation: number };
+      global: { generation: number; dispatchCount: number; routeKey: string };
       wakeupPrompt: string;
     };
     assert.equal(rotJson.ok, true);
-    assert.equal(rotJson.record.generation, 2);
-    assert.match(rotJson.record.routeKey, /-v2$/);
+    assert.equal(rotJson.global.generation, prevGen + 1);
+    assert.equal(rotJson.global.dispatchCount, 0);
+    assert.equal(rotJson.global.routeKey, `global-v${prevGen + 1}`);
 
-    // 5. Telemetry overview & extensions toggle
-    const telRes = await fetch(`${adminBase}/api/telemetry/overview`);
+    // 5. Instant quick-claim endpoint returns concise claim prompt
+    const claimRes = await adminFetch("/api/dispatch/quick-claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(claimRes.status, 200);
+    const claimJson = (await claimRes.json()) as { ok: boolean; prompt: string; copied: boolean };
+    assert.equal(claimJson.ok, true);
+    assert.equal(claimJson.copied, true);
+    assert.ok(claimJson.prompt.length > 10);
+
+    // 6. Telemetry overview & extensions list (only 4 real items; dead shells removed)
+    const telRes = await adminFetch("/api/telemetry/overview");
     assert.equal(telRes.status, 200);
     const telJson = (await telRes.json()) as { ok: boolean; telemetry: { heatmap12Weeks: unknown[] } };
     assert.equal(telJson.ok, true);
     assert.equal(telJson.telemetry.heatmap12Weeks.length, 84);
 
-    const extRes = await fetch(`${adminBase}/api/extensions/toggle`, {
+    const extListRes = await adminFetch("/api/extensions");
+    assert.equal(extListRes.status, 200);
+    const extListJson = (await extListRes.json()) as {
+      ok: boolean;
+      extensions: Array<{ id: string; enabled: boolean }>;
+    };
+    assert.equal(extListJson.extensions.length, 4);
+    assert.ok(!extListJson.extensions.some((e) => e.id === "ag-session-branch" || e.id === "ag-liquid-beam"));
+
+    const extRes = await adminFetch("/api/extensions/toggle", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: "ag-i18n-compact", enabled: true }),
@@ -897,9 +1107,9 @@ describe("mac-remote-mcp E2E", () => {
     assert.equal(extJson.extensions.find((e) => e.id === "ag-i18n-compact")?.enabled, true);
   });
 
-  it("13. External models multi-URL provider store, API key redaction, and single/orchestrator routing", async () => {
+  it("13. External models Keychain storage, API key redaction, routing, and secret cleanup on delete", async () => {
     // 1. Add Magpie local gateway provider
-    const p1Res = await fetch(`${adminBase}/api/external-models/provider`, {
+    const p1Res = await adminFetch("/api/external-models/provider", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -919,7 +1129,7 @@ describe("mac-remote-mcp E2E", () => {
     assert.equal(p1.provider.apiKey, undefined);
 
     // 2. Add a second custom OpenAI-compatible URL + API Key provider
-    const p2Res = await fetch(`${adminBase}/api/external-models/provider`, {
+    const p2Res = await adminFetch("/api/external-models/provider", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -943,8 +1153,18 @@ describe("mac-remote-mcp E2E", () => {
     assert.equal(p2.externalModels.providers.length, 2);
     assert.equal(p2.externalModels.availableModels.length, 4);
 
+    // Verify disk file has zero plaintext apiKey while Keychain hydrates in memory
+    const diskExt = JSON.parse(
+      fs.readFileSync(path.join(tmpDataDir, "external-models.json"), "utf8")
+    ) as { providers: Array<{ id: string; apiKey: string }> };
+    const diskP2 = diskExt.providers.find((x) => x.id === p2.provider.id);
+    assert.ok(diskP2);
+    assert.equal(diskP2.apiKey, "");
+    const memStore = loadExternalModelsStore();
+    assert.equal(memStore.providers.find((x) => x.id === p2.provider.id)?.apiKey, "sk-test-secret-12345");
+
     // 3. Switch to Orchestrator routing (Native Planner + DeepSeek Executor)
-    const rRes = await fetch(`${adminBase}/api/external-models/routing`, {
+    const rRes = await adminFetch("/api/external-models/routing", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -961,8 +1181,8 @@ describe("mac-remote-mcp E2E", () => {
     assert.equal(rJson.externalModels.routing.mode, "orchestrator");
     assert.equal(rJson.externalModels.routing.executorModel.modelId, "deepseek-chat");
 
-    // 4. Delete provider and verify cleanup
-    const delRes = await fetch(`${adminBase}/api/external-models/provider/delete`, {
+    // 4. Delete provider and verify routing cleanup AND Keychain secret deletion
+    const delRes = await adminFetch("/api/external-models/provider/delete", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: p2.provider.id }),
@@ -974,5 +1194,92 @@ describe("mac-remote-mcp E2E", () => {
     };
     assert.equal(delJson.externalModels.providers.length, 1);
     assert.equal(delJson.externalModels.routing.executorModel.providerId, "");
+    assert.equal(getSecret(`ext-provider:${p2.provider.id}`), "");
+  });
+
+  it("14. Concurrency protection: atomic queue claim prevents double-claim & file lock recovers from stale .lock", async () => {
+    // Re-issue an access token via static client since test 8 revoked all tokens
+    const redirectUri = "https://oauth-redirect.googleusercontent.com/r";
+    const { verifier, challenge } = pkcePair();
+    const authUrl = new URL(`${mcpBase}/authorize`);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", staticClientId);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("state", "lock-test");
+    authUrl.searchParams.set("code_challenge", challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+
+    const getRes = await fetch(authUrl);
+    const csrf = extractCsrf(await getRes.text());
+    const postAuth = await fetch(`${mcpBase}/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      redirect: "manual",
+      body: new URLSearchParams({
+        client_id: staticClientId,
+        redirect_uri: redirectUri,
+        scope: "mac:control",
+        state: "lock-test",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        csrf,
+        action: "approve",
+        passphrase: ownerPassphrase,
+      }),
+    });
+    const code = new URL(postAuth.headers.get("location") || "").searchParams.get("code") || "";
+    const tokenRes = await fetch(`${mcpBase}/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: staticClientId,
+        client_secret: staticClientSecret,
+        code,
+        redirect_uri: redirectUri,
+        code_verifier: verifier,
+      }),
+    });
+    assert.equal(tokenRes.status, 200);
+    const freshToken = ((await tokenRes.json()) as { access_token: string }).access_token;
+
+    // Submit a task and ensure claiming it twice only succeeds once
+    const subRes = await adminFetch("/api/queue/submit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: "Atomic Claim Check",
+        prompt: "Only one worker should claim this task",
+        skipNotify: true,
+      }),
+    });
+    assert.equal(subRes.status, 200);
+    const subTaskId = ((await subRes.json()) as { task: { id: string } }).task.id;
+
+    const [claimA, claimB] = await Promise.all([
+      callTool("queue_claim_task", { taskId: subTaskId }, freshToken),
+      callTool("queue_claim_task", { taskId: subTaskId }, freshToken),
+    ]);
+    const resA = JSON.parse(claimA.text) as { hasTask: boolean };
+    const resB = JSON.parse(claimB.text) as { hasTask: boolean };
+    assert.equal([resA.hasTask, resB.hasTask].filter(Boolean).length, 1);
+
+    // Verify stale .lock recovery and cleanup
+    const lockTarget = path.join(tmpRoot, "lock-target.json");
+    const staleLock = `${lockTarget}.lock`;
+    fs.writeFileSync(staleLock, "999999\n0\n", "utf8");
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(staleLock, past, past);
+
+    const lockOut = withFileLockSync(
+      lockTarget,
+      () => {
+        fs.writeFileSync(lockTarget, "{\"ok\":true}\n", "utf8");
+        return "acquired";
+      },
+      { staleMs: 500 }
+    );
+    assert.equal(lockOut, "acquired");
+    assert.equal(fs.existsSync(staleLock), false);
   });
 });
