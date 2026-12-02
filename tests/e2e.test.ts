@@ -19,6 +19,9 @@ const execFileAsync = promisify(execFile);
 let tmpRoot = "";
 let tmpDataDir = "";
 let tmpWorkspace = "";
+let tmpPluginsDir = "";
+let prevDataDirEnv: string | undefined;
+let prevPluginsDirEnv: string | undefined;
 let mcpBase = "";
 let adminBase = "";
 let adminPort = 0;
@@ -113,11 +116,16 @@ async function setAdminPolicy(patch: Record<string, unknown>): Promise<void> {
 
 describe("mac-remote-mcp E2E", () => {
   before(async () => {
+    prevDataDirEnv = process.env.MAC_REMOTE_MCP_DATA_DIR;
+    prevPluginsDirEnv = process.env.ANTIGRAVITY_PLUGINS_DIR;
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mac-remote-mcp-e2e-"));
     tmpDataDir = path.join(tmpRoot, "data");
     tmpWorkspace = path.join(tmpRoot, "workspace");
+    tmpPluginsDir = path.join(tmpRoot, "plugins");
     fs.mkdirSync(tmpWorkspace, { recursive: true });
+    fs.mkdirSync(tmpPluginsDir, { recursive: true });
     process.env.MAC_REMOTE_MCP_DATA_DIR = tmpDataDir;
+    process.env.ANTIGRAVITY_PLUGINS_DIR = tmpPluginsDir;
 
     const srv = await startServers({ mcpPort: 0, adminPort: 0, quiet: true });
     stopServers = srv.close;
@@ -136,6 +144,10 @@ describe("mac-remote-mcp E2E", () => {
   after(async () => {
     delete process.env.MCP_DIALOG_MOCK;
     clearSecretCacheForTests();
+    if (prevDataDirEnv === undefined) delete process.env.MAC_REMOTE_MCP_DATA_DIR;
+    else process.env.MAC_REMOTE_MCP_DATA_DIR = prevDataDirEnv;
+    if (prevPluginsDirEnv === undefined) delete process.env.ANTIGRAVITY_PLUGINS_DIR;
+    else process.env.ANTIGRAVITY_PLUGINS_DIR = prevPluginsDirEnv;
     if (stopServers) await stopServers();
     if (tmpRoot && fs.existsSync(tmpRoot)) {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -516,6 +528,8 @@ describe("mac-remote-mcp E2E", () => {
       assert.ok(tools.includes(expected), `Expected tool ${expected} in tools/list`);
     }
     assert.ok(!tools.some((t) => t.includes("set_mode") || t.includes("update_policy")));
+    assert.ok(!tools.includes("external_worker_run"), "external_worker_run must not be exposed on remote 3847 MCP");
+    assert.ok(!tools.includes("external_ask"), "external_ask must not be exposed on remote 3847 MCP");
 
     // Authenticated GET /mcp returns 405 Method Not Allowed
     const getAuthed = await fetch(`${mcpBase}/mcp`, {

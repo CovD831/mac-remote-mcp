@@ -1,0 +1,12 @@
+{
+  "name": "mac-remote-companion",
+  "displayName": "Mac Remote Companion",
+  "version": "2.0.0",
+  "description": "Local companion plugin providing sandboxed external subagent workers (Magpie / OpenAI / Anthropic / Gemini / Codex CLI) routed by your Antigravity composer selection, plus Gemini Web async delegation.",
+  "repository": "https://github.com/CovD831/mac-remote-mcp",
+  "suggestedPrompts": [
+    "Check active external model routing and local providers",
+    "Run a read-only external worker audit on this repository",
+    "Delegate a background web research task to Gemini Web"
+  ]
+}

@@ -2,11 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { execFileSync, spawn } from "node:child_process";
 import { ensureDataDir, getDataDir } from "./config.js";
 import { atomicWriteJsonSync, withFileLockSync } from "./file-lock.js";
-import { deleteSecret, getSecret, setSecret } from "./keychain.js";
+import { deleteSecret, getSecret, invalidateSecretCache, setSecret } from "./keychain.js";
 
-export type ExternalProviderKind = "magpie" | "openai" | "anthropic" | "gemini";
+export type ExternalProviderKind = "magpie" | "openai" | "anthropic" | "gemini" | "codex_cli";
 export type ExternalRoutingMode = "off" | "single" | "orchestrator";
 
 export interface ExternalProviderRecord {
@@ -54,8 +55,15 @@ export interface MagpieAutoStatus {
   lastError: string;
 }
 
+export interface CodexCliStatus {
+  detected: boolean;
+  binPath: string;
+  version: string;
+}
+
 export interface ExternalModelsPublicState {
   magpieAuto: MagpieAutoStatus;
+  codexCli: CodexCliStatus;
   providers: ExternalProviderPublic[];
   routing: ExternalRoutingConfig;
   availableModels: Array<{
@@ -68,10 +76,72 @@ export interface ExternalModelsPublicState {
   updatedAt: string;
 }
 
-const MAGPIE_AUTO_PROVIDER_ID = "magpie_auto";
+export const MAGPIE_AUTO_PROVIDER_ID = "magpie_auto";
+export const CODEX_CLI_PROVIDER_ID = "codex_cli_auto";
 
 function providerSecretAccount(id: string): string {
   return `ext-provider:${id}`;
+}
+
+let codexCliCache: { checkedAt: number; status: CodexCliStatus } = {
+  checkedAt: 0,
+  status: { detected: false, binPath: "", version: "" },
+};
+
+export function detectLocalCodexCli(forceRefresh = false): CodexCliStatus {
+  const overrideBin = (process.env.MAC_REMOTE_MCP_CODEX_BIN || "").trim();
+  if (overrideBin) {
+    if (fs.existsSync(overrideBin)) {
+      return { detected: true, binPath: overrideBin, version: "custom" };
+    }
+    return { detected: false, binPath: "", version: "" };
+  }
+  if (process.env.NODE_ENV === "test") {
+    return { detected: false, binPath: "", version: "" };
+  }
+  const now = Date.now();
+  if (!forceRefresh && codexCliCache.checkedAt > 0 && now - codexCliCache.checkedAt < 60_000) {
+    return { ...codexCliCache.status };
+  }
+  const candidates = [
+    "/opt/homebrew/bin/codex",
+    "/usr/local/bin/codex",
+    path.join(os.homedir(), ".npm-global", "bin", "codex"),
+    path.join(os.homedir(), ".local", "bin", "codex"),
+  ];
+  let binPath = candidates.find((p) => fs.existsSync(p)) || "";
+  if (!binPath) {
+    try {
+      const found = execFileSync("/usr/bin/which", ["codex"], {
+        encoding: "utf8",
+        stdio: ["pipe", "pipe", "pipe"],
+        timeout: 1500,
+      }).trim();
+      if (found && fs.existsSync(found)) {
+        binPath = found;
+      }
+    } catch {
+      // codex not in PATH
+    }
+  }
+  let status: CodexCliStatus = { detected: false, binPath: "", version: "" };
+  if (binPath) {
+    let version = "";
+    try {
+      version = execFileSync(binPath, ["--version"], {
+        encoding: "utf8",
+        stdio: ["pipe", "pipe", "pipe"],
+        timeout: 2000,
+      })
+        .trim()
+        .split(/\r?\n/)[0] || "";
+    } catch {
+      // version flag optional
+    }
+    status = { detected: true, binPath, version };
+  }
+  codexCliCache = { checkedAt: now, status };
+  return { ...status };
 }
 
 let magpieAutoCache: MagpieAutoStatus = {
@@ -268,8 +338,28 @@ function loadExternalModelsStoreUnlocked(): ExternalModelsStoreFile {
   return hydrateProvidersFromKeychain(store);
 }
 
+let lastStorePath = "";
+let lastStoreMtimeMs = -1;
+
+function syncSecretCacheWithDiskStore(filePath: string): void {
+  let mtimeMs = 0;
+  try {
+    if (fs.existsSync(filePath)) {
+      mtimeMs = fs.statSync(filePath).mtimeMs;
+    }
+  } catch {
+    mtimeMs = 0;
+  }
+  if (filePath !== lastStorePath || mtimeMs !== lastStoreMtimeMs) {
+    lastStorePath = filePath;
+    lastStoreMtimeMs = mtimeMs;
+    invalidateSecretCache();
+  }
+}
+
 export function loadExternalModelsStore(): ExternalModelsStoreFile {
   const p = getExternalModelsPath();
+  syncSecretCacheWithDiskStore(p);
   const initial = readExternalModelsDiskUnlocked();
   if (initial.hasLegacyKeys) {
     withFileLockSync(p, () => {
@@ -283,6 +373,7 @@ export function loadExternalModelsStore(): ExternalModelsStoreFile {
         saveExternalModelsStore(latest.store);
       }
     });
+    syncSecretCacheWithDiskStore(p);
   }
   return hydrateProvidersFromKeychain(readExternalModelsDiskUnlocked().store);
 }
@@ -296,7 +387,14 @@ export function saveExternalModelsStore(store: ExternalModelsStoreFile): Externa
     providers: sliced.map((prov) => ({ ...prov, apiKey: "" })),
     updatedAt,
   };
-  atomicWriteJsonSync(getExternalModelsPath(), diskStore, 0o600);
+  const p = getExternalModelsPath();
+  atomicWriteJsonSync(p, diskStore, 0o600);
+  try {
+    lastStorePath = p;
+    lastStoreMtimeMs = fs.statSync(p).mtimeMs;
+  } catch {
+    // ignore stat failure
+  }
   return {
     ...store,
     providers: sliced,
@@ -322,7 +420,18 @@ function buildPublicState(store: ExternalModelsStoreFile): ExternalModelsPublicS
       });
     }
   }
-  // 2. User-configured custom URL providers
+  // 2. Local Codex CLI (if detected)
+  const codexCli = detectLocalCodexCli();
+  if (codexCli.detected) {
+    availableModels.push({
+      providerId: CODEX_CLI_PROVIDER_ID,
+      providerName: "Codex CLI",
+      kind: "codex_cli",
+      modelId: "codex-default",
+      displayLabel: "Codex CLI · 默认模型",
+    });
+  }
+  // 3. User-configured custom URL / CLI providers
   for (const p of store.providers) {
     if (!p.enabled) continue;
     for (const m of p.models) {
@@ -337,6 +446,7 @@ function buildPublicState(store: ExternalModelsStoreFile): ExternalModelsPublicS
   }
   return {
     magpieAuto: { ...magpieAutoCache },
+    codexCli,
     providers,
     routing: store.routing,
     availableModels,
@@ -362,7 +472,7 @@ export function upsertExternalProvider(input: {
   if (!name) {
     return { ok: false, error: "供应商名称不能为空", state: getExternalModelsPublicState() };
   }
-  if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
+  if (input.kind !== "codex_cli" && (!baseUrl || !/^https?:\/\//i.test(baseUrl))) {
     return { ok: false, error: "请输入有效的 http:// 或 https:// 接口地址", state: getExternalModelsPublicState() };
   }
 
@@ -376,6 +486,7 @@ export function upsertExternalProvider(input: {
       : undefined;
 
     const suppliedKey = typeof input.apiKey === "string" && input.apiKey.trim() ? input.apiKey.trim() : "";
+    const resolvedBaseUrl = baseUrl || (input.kind === "codex_cli" ? "codex" : "");
     let saved: ExternalProviderRecord;
 
     if (idx >= 0) {
@@ -389,7 +500,7 @@ export function upsertExternalProvider(input: {
         ...cur,
         name,
         kind: input.kind,
-        baseUrl,
+        baseUrl: resolvedBaseUrl,
         apiKey: effectiveKey,
         enabled: typeof input.enabled === "boolean" ? input.enabled : cur.enabled,
         models: cleanModels && cleanModels.length > 0 ? cleanModels : cur.models,
@@ -405,10 +516,10 @@ export function upsertExternalProvider(input: {
         id: newId,
         name,
         kind: input.kind,
-        baseUrl,
+        baseUrl: resolvedBaseUrl,
         apiKey: suppliedKey,
         enabled: input.enabled !== false,
-        models: cleanModels || [],
+        models: cleanModels && cleanModels.length > 0 ? cleanModels : input.kind === "codex_cli" ? ["codex-default"] : [],
         lastSyncAt: "",
         lastError: "",
         createdAt: now,
@@ -493,12 +604,53 @@ export async function syncExternalProviderModels(
     };
   }
 
+  if (prov.kind === "codex_cli") {
+    const cli = detectLocalCodexCli(true);
+    return withFileLockSync(getExternalModelsPath(), () => {
+      const latestStore = loadExternalModelsStoreUnlocked();
+      const idx = latestStore.providers.findIndex((p) => p.id === providerId);
+      if (idx < 0) {
+        return {
+          ok: false,
+          models: [],
+          error: `供应商已被删除: ${providerId}`,
+          state: buildPublicState(latestStore),
+        };
+      }
+      const latestProv = latestStore.providers[idx];
+      const now = new Date().toISOString();
+      if (!cli.detected && (!latestProv.baseUrl || latestProv.baseUrl === "codex" || !fs.existsSync(latestProv.baseUrl))) {
+        latestStore.providers[idx] = { ...latestProv, lastError: "未检测到本机 codex CLI", updatedAt: now };
+        const saved = saveExternalModelsStore(latestStore);
+        return {
+          ok: false,
+          models: latestProv.models,
+          error: "未检测到本机 codex CLI",
+          state: buildPublicState(saved),
+        };
+      }
+      const merged = Array.from(new Set(["codex-default", "gpt-5-codex", "o3", ...latestProv.models])).slice(0, 100);
+      latestStore.providers[idx] = {
+        ...latestProv,
+        models: merged,
+        lastSyncAt: now,
+        lastError: "",
+        updatedAt: now,
+      };
+      const saved = saveExternalModelsStore(latestStore);
+      return {
+        ok: true,
+        models: merged,
+        state: buildPublicState(saved),
+      };
+    });
+  }
+
   const buildModelsUrl = () => {
     const base = normalizeBaseUrl(prov.baseUrl);
     if (prov.kind === "gemini") {
-      const sep = base.includes("?") ? "&" : "?";
       const root = base.endsWith("/v1beta") || base.endsWith("/v1") ? base : `${base}/v1beta`;
-      return `${root}/models${prov.apiKey ? `${sep}key=${encodeURIComponent(prov.apiKey)}` : ""}`;
+      return `${root}/models`;
     }
     if (base.endsWith("/v1")) return `${base}/models`;
     return `${base}/v1/models`;
@@ -513,7 +665,9 @@ export async function syncExternalProviderModels(
       if (prov.kind === "anthropic") {
         headers["x-api-key"] = prov.apiKey;
         headers["anthropic-version"] = "2023-06-01";
-      } else if (prov.kind !== "gemini") {
+      } else if (prov.kind === "gemini") {
+        headers["x-goog-api-key"] = prov.apiKey;
+      } else {
         headers["Authorization"] = `Bearer ${prov.apiKey}`;
       }
     }
@@ -589,20 +743,110 @@ export async function syncExternalProviderModels(
   });
 }
 
+function resolveCodexBinary(provider: ExternalProviderRecord): string {
+  const custom = provider.baseUrl.trim();
+  if (custom && custom !== "codex" && !/^https?:\/\//i.test(custom) && fs.existsSync(custom)) {
+    return custom;
+  }
+  return detectLocalCodexCli().binPath;
+}
+
+export async function runCodexCliCommand(opts: {
+  provider: ExternalProviderRecord;
+  modelId: string;
+  prompt: string;
+  cwd?: string;
+  sandboxMode?: "read-only" | "workspace-write" | "danger-full-access";
+  abortSignal?: AbortSignal;
+}): Promise<{ text: string; exitCode: number }> {
+  const binPath = resolveCodexBinary(opts.provider);
+  if (!binPath) {
+    throw new Error("未检测到本机 Codex CLI，请先安装 codex 或选择其它外部模型。");
+  }
+  const args = ["exec", "--skip-git-repo-check"];
+  if (opts.sandboxMode) {
+    args.push("--sandbox", opts.sandboxMode);
+  }
+  if (opts.modelId && opts.modelId !== "codex-default") {
+    args.push("-m", opts.modelId);
+  }
+  args.push(opts.prompt);
+
+  return await new Promise((resolve, reject) => {
+    const child = spawn(binPath, args, {
+      cwd: opts.cwd || process.cwd(),
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+    const onAbort = () => {
+      child.kill("SIGTERM");
+    };
+    if (opts.abortSignal) {
+      if (opts.abortSignal.aborted) {
+        onAbort();
+      } else {
+        opts.abortSignal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    child.on("error", (err) => {
+      opts.abortSignal?.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      opts.abortSignal?.removeEventListener("abort", onAbort);
+      const exitCode = code ?? 1;
+      const combined = (stdout.trim() || stderr.trim()).trim();
+      if (opts.abortSignal?.aborted) {
+        reject(new Error("Codex CLI execution cancelled"));
+        return;
+      }
+      if (exitCode !== 0 && !stdout.trim()) {
+        reject(new Error(`Codex CLI exited (${exitCode}): ${combined.slice(0, 300)}`));
+        return;
+      }
+      resolve({ text: combined, exitCode });
+    });
+  });
+}
+
 export async function callExternalModelOnce(opts: {
   provider: ExternalProviderRecord;
   modelId: string;
   prompt: string;
   systemPrompt?: string;
+  cwd?: string;
+  abortSignal?: AbortSignal;
 }): Promise<{ text: string; providerName: string; modelId: string; durationMs: number }> {
   const started = Date.now();
   const base = normalizeBaseUrl(opts.provider.baseUrl);
   const sys = opts.systemPrompt?.trim() || "You are a precise, concise engineering subagent.";
 
+  if (opts.provider.kind === "codex_cli") {
+    const combinedPrompt = `${sys}\n\n---\n\n${opts.prompt}`;
+    const res = await runCodexCliCommand({
+      provider: opts.provider,
+      modelId: opts.modelId,
+      prompt: combinedPrompt,
+      cwd: opts.cwd,
+      sandboxMode: "read-only",
+      abortSignal: opts.abortSignal,
+    });
+    return { text: res.text, providerName: opts.provider.name, modelId: opts.modelId, durationMs: Date.now() - started };
+  }
+
   if (opts.provider.kind === "anthropic") {
     const url = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
     const resp = await fetch(url, {
       method: "POST",
+      signal: opts.abortSignal,
       headers: {
         "Content-Type": "application/json",
         "x-api-key": opts.provider.apiKey,
@@ -623,10 +867,15 @@ export async function callExternalModelOnce(opts: {
 
   if (opts.provider.kind === "gemini") {
     const root = base.endsWith("/v1beta") || base.endsWith("/v1") ? base : `${base}/v1beta`;
-    const url = `${root}/models/${encodeURIComponent(opts.modelId)}:generateContent?key=${encodeURIComponent(opts.provider.apiKey)}`;
+    const url = `${root}/models/${encodeURIComponent(opts.modelId)}:generateContent`;
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (opts.provider.apiKey) {
+      headers["x-goog-api-key"] = opts.provider.apiKey;
+    }
     const resp = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      signal: opts.abortSignal,
+      headers,
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: sys }] },
         contents: [{ role: "user", parts: [{ text: opts.prompt }] }],
@@ -649,6 +898,7 @@ export async function callExternalModelOnce(opts: {
   }
   const resp = await fetch(url, {
     method: "POST",
+    signal: opts.abortSignal,
     headers,
     body: JSON.stringify({
       model: opts.modelId,
@@ -666,45 +916,174 @@ export async function callExternalModelOnce(opts: {
   return { text, providerName: opts.provider.name, modelId: opts.modelId, durationMs: Date.now() - started };
 }
 
-export function resolveActiveModelForRole(role: "executor" | "planner"): {
+function buildMagpieAutoProvider(addr: string): ExternalProviderRecord {
+  const now = new Date().toISOString();
+  return {
+    id: MAGPIE_AUTO_PROVIDER_ID,
+    name: "Magpie",
+    kind: "magpie",
+    baseUrl: `http://${addr}`,
+    apiKey: "",
+    enabled: true,
+    models: magpieAutoCache.models,
+    lastSyncAt: magpieAutoCache.lastSyncAt,
+    lastError: "",
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function buildCodexCliAutoProvider(cli: CodexCliStatus): ExternalProviderRecord {
+  const now = new Date().toISOString();
+  return {
+    id: CODEX_CLI_PROVIDER_ID,
+    name: "Codex CLI",
+    kind: "codex_cli",
+    baseUrl: cli.binPath || "codex",
+    apiKey: "",
+    enabled: true,
+    models: ["codex-default"],
+    lastSyncAt: now,
+    lastError: "",
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export function resolveExternalModelTarget(opts?: {
+  providerId?: string;
+  modelId?: string;
+  model?: string;
+  role?: "executor" | "planner";
+}): {
   provider: ExternalProviderRecord;
   modelId: string;
 } | null {
   const store = loadExternalModelsStore();
-  let ref: ExternalModelRef | null = null;
-  if (store.routing.mode === "single") {
-    ref = store.routing.singleModel;
-  } else if (store.routing.mode === "orchestrator") {
-    ref = role === "planner" ? store.routing.plannerModel : store.routing.executorModel;
-  } else {
-    // Fallback to first configured model if user invokes tool directly
-    ref = store.routing.executorModel.providerId
-      ? store.routing.executorModel
-      : store.routing.singleModel;
+  const role = opts?.role === "planner" ? "planner" : "executor";
+
+  const resolveFromRef = (ref: ExternalModelRef | null): { provider: ExternalProviderRecord; modelId: string } | null => {
+    if (!ref || !ref.providerId || ref.providerId === "native" || !ref.modelId) {
+      return null;
+    }
+    if (ref.providerId === MAGPIE_AUTO_PROVIDER_ID) {
+      const addr = magpieAutoCache.addr || readLocalMagpieAddr();
+      if (!addr) return null;
+      return {
+        provider: buildMagpieAutoProvider(addr),
+        modelId: ref.modelId,
+      };
+    }
+    if (ref.providerId === CODEX_CLI_PROVIDER_ID) {
+      const cli = detectLocalCodexCli();
+      if (!cli.detected) return null;
+      return {
+        provider: buildCodexCliAutoProvider(cli),
+        modelId: ref.modelId,
+      };
+    }
+    const provider = store.providers.find((p) => p.id === ref.providerId && p.enabled);
+    if (!provider) return null;
+    return { provider, modelId: ref.modelId };
+  };
+
+  const explicitProviderId = opts?.providerId?.trim() || "";
+  const explicitModelId = opts?.modelId?.trim() || "";
+  const explicitModel = opts?.model?.trim() || "";
+
+  if (explicitProviderId) {
+    if (explicitProviderId === "native") return null;
+    let modelId = explicitModelId || explicitModel;
+    if (!modelId) {
+      if (explicitProviderId === CODEX_CLI_PROVIDER_ID) {
+        modelId = "codex-default";
+      } else if (explicitProviderId === MAGPIE_AUTO_PROVIDER_ID) {
+        modelId = magpieAutoCache.models[0] || "";
+      } else {
+        const matched = store.providers.find((p) => p.id === explicitProviderId && p.enabled);
+        modelId = matched?.models[0] || "";
+      }
+    }
+    return resolveFromRef({ providerId: explicitProviderId, modelId });
   }
-  if (!ref || !ref.providerId || ref.providerId === "native" || !ref.modelId) {
+
+  const shorthand = explicitModel || explicitModelId;
+  if (shorthand) {
+    // 1. Check explicit providerId/modelId or providerId:modelId prefix
+    const sepMatch = shorthand.match(/^([^/:]+)[/:](.+)$/);
+    if (sepMatch) {
+      const [, prefix, rest] = sepMatch;
+      const isKnownProvider =
+        prefix === MAGPIE_AUTO_PROVIDER_ID ||
+        prefix === CODEX_CLI_PROVIDER_ID ||
+        store.providers.some((p) => p.id === prefix && p.enabled);
+      if (isKnownProvider) {
+        return resolveFromRef({ providerId: prefix, modelId: rest.trim() });
+      }
+    }
+
+    // 2. Check Codex CLI auto shorthand
+    if (shorthand === CODEX_CLI_PROVIDER_ID || shorthand === "codex-default" || shorthand === "Codex CLI · 默认模型") {
+      return resolveFromRef({ providerId: CODEX_CLI_PROVIDER_ID, modelId: "codex-default" });
+    }
+
+    // 3. Check currently selected composer routing target first
+    const activeRef =
+      store.routing.mode === "single"
+        ? store.routing.singleModel
+        : store.routing.mode === "orchestrator"
+          ? role === "planner"
+            ? store.routing.plannerModel
+            : store.routing.executorModel
+          : null;
+    if (activeRef && activeRef.providerId && activeRef.providerId !== "native") {
+      if (activeRef.modelId === shorthand) {
+        const hit = resolveFromRef(activeRef);
+        if (hit) return hit;
+      }
+      const activeProv = store.providers.find((p) => p.id === activeRef.providerId && p.enabled);
+      if (activeProv && activeProv.models.includes(shorthand)) {
+        return { provider: activeProv, modelId: shorthand };
+      }
+    }
+
+    // 4. Match across enabled user-configured providers
+    for (const p of store.providers) {
+      if (!p.enabled) continue;
+      for (const m of p.models) {
+        if (m === shorthand || `${p.name} · ${m}` === shorthand) {
+          return { provider: p, modelId: m };
+        }
+      }
+    }
+
+    // 5. Match Magpie auto models
+    const magpieAddr = magpieAutoCache.addr || readLocalMagpieAddr();
+    if (magpieAddr) {
+      for (const m of magpieAutoCache.models) {
+        if (m === shorthand || `Magpie · ${m}` === shorthand) {
+          return { provider: buildMagpieAutoProvider(magpieAddr), modelId: m };
+        }
+      }
+    }
+
     return null;
   }
-  if (ref.providerId === MAGPIE_AUTO_PROVIDER_ID && magpieAutoCache.addr) {
-    const now = new Date().toISOString();
-    return {
-      provider: {
-        id: MAGPIE_AUTO_PROVIDER_ID,
-        name: "Magpie",
-        kind: "magpie",
-        baseUrl: `http://${magpieAutoCache.addr}`,
-        apiKey: "",
-        enabled: true,
-        models: magpieAutoCache.models,
-        lastSyncAt: magpieAutoCache.lastSyncAt,
-        lastError: "",
-        createdAt: now,
-        updatedAt: now,
-      },
-      modelId: ref.modelId,
-    };
+
+  // No explicit target specified: strictly follow composer routing mode
+  if (store.routing.mode === "off") {
+    return null;
   }
-  const provider = store.providers.find((p) => p.id === ref!.providerId && p.enabled);
-  if (!provider) return null;
-  return { provider, modelId: ref.modelId };
+  if (store.routing.mode === "single") {
+    return resolveFromRef(store.routing.singleModel);
+  }
+  const roleRef = role === "planner" ? store.routing.plannerModel : store.routing.executorModel;
+  return resolveFromRef(roleRef);
+}
+
+export function resolveActiveModelForRole(role: "executor" | "planner"): {
+  provider: ExternalProviderRecord;
+  modelId: string;
+} | null {
+  return resolveExternalModelTarget({ role });
 }

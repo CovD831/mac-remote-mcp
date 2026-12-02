@@ -68,6 +68,11 @@ import {
   updateExternalRouting,
   upsertExternalProvider,
 } from "./external-models.js";
+import {
+  getCompanionPluginStatus,
+  installCompanionPlugin,
+  uninstallCompanionPlugin,
+} from "./plugin-installer.js";
 import { ApprovalMode, AuditEntry, ServerConfig, ToolGroup } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -295,6 +300,7 @@ export function createAdminApp(
     }
     const permissions = cachedPerms;
     const tunnel = loadTunnelConfig();
+    const companionPlugin = getCompanionPluginStatus();
 
     const auditAll = readAudit(500);
     const nowMs = Date.now();
@@ -361,6 +367,7 @@ export function createAdminApp(
         antigravitySkillInstalled: fs.existsSync(
           path.join(os.homedir(), ".gemini", "antigravity", "skills", "gemini-web-delegate", "SKILL.md")
         ),
+        companionPluginInstalled: companionPlugin.installed,
       },
       ports: {
         mcpPort: config.mcpPort,
@@ -379,6 +386,7 @@ export function createAdminApp(
       dispatch: getDispatchOverview(),
       extensions: listCompanionExtensions(),
       injector: getInjectorStatus(),
+      companionPlugin,
       externalModels: getExternalModelsPublicState(),
       queueNotify: (() => {
         const n = loadQueueNotifyConfig();
@@ -1000,7 +1008,12 @@ ${progArgsXml}
     const body = (req.body || {}) as Record<string, unknown>;
     const rawKind = String(body.kind || "openai").trim();
     const kind: ExternalProviderKind =
-      rawKind === "magpie" || rawKind === "anthropic" || rawKind === "gemini" ? rawKind : "openai";
+      rawKind === "magpie" ||
+      rawKind === "anthropic" ||
+      rawKind === "gemini" ||
+      rawKind === "codex_cli"
+        ? rawKind
+        : "openai";
     const rawModels = Array.isArray(body.models)
       ? body.models.map((v) => String(v).trim()).filter(Boolean)
       : typeof body.modelsText === "string"
@@ -1295,6 +1308,20 @@ ${progArgsXml}
     }
   });
 
+  app.get("/api/plugin/status", (_req: Request, res: Response) => {
+    res.json({ ok: true, plugin: getCompanionPluginStatus() });
+  });
+
+  app.post("/api/plugin/install", (_req: Request, res: Response) => {
+    const out = installCompanionPlugin();
+    res.status(out.ok ? 200 : 500).json(out);
+  });
+
+  app.post("/api/plugin/uninstall", (_req: Request, res: Response) => {
+    const out = uninstallCompanionPlugin();
+    res.status(out.ok ? 200 : 500).json(out);
+  });
+
   app.post("/api/skills/install-antigravity", async (_req: Request, res: Response) => {
     const scriptPath = path.join(PROJECT_ROOT, "scripts", "install-antigravity-skill.sh");
     if (!fs.existsSync(scriptPath)) {
@@ -1302,14 +1329,20 @@ ${progArgsXml}
       return;
     }
     try {
-      const { stdout } = await execFileAsync("/bin/bash", [scriptPath], {
-        cwd: PROJECT_ROOT,
-        timeout: 15000,
-      });
+      let stdout = "";
+      if (process.env.NODE_ENV !== "test") {
+        const resExec = await execFileAsync("/bin/bash", [scriptPath], {
+          cwd: PROJECT_ROOT,
+          timeout: 15000,
+        });
+        stdout = resExec.stdout.trim();
+      }
+      const pluginRes = installCompanionPlugin();
       res.json({
-        ok: true,
-        installed: true,
-        output: stdout.trim(),
+        ok: pluginRes.ok,
+        installed: pluginRes.ok,
+        output: stdout,
+        companionPlugin: pluginRes.plugin,
       });
     } catch (err) {
       res.status(500).json({

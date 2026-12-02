@@ -1,27 +1,58 @@
+import fs from "node:fs";
+import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { getDataDir } from "./config.js";
+import { ensureDataDir, getDataDir } from "./config.js";
+import { atomicWriteJsonSync, withFileLockSync } from "./file-lock.js";
 
 export const KEYCHAIN_SERVICE = "com.mac-remote-mcp.secrets";
+export const KEYCHAIN_CACHE_TTL_MS = 15_000;
 
 const ACCOUNT_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 
-const testSecrets = new Map<string, string>();
-const keychainCache = new Map<string, string | null>();
+interface CacheEntry {
+  value: string | null;
+  cachedAt: number;
+}
+
+const keychainCache = new Map<string, CacheEntry>();
 
 function validateAccount(account: string): string {
-  const trimmed = account.trim();
-  if (!ACCOUNT_RE.test(trimmed)) {
+  const clean = account.trim();
+  if (!ACCOUNT_RE.test(clean)) {
     throw new Error(`Invalid keychain account identifier: ${account}`);
   }
-  return trimmed;
+  return clean;
 }
 
 function cacheKey(account: string): string {
   return `${getDataDir()}::${account}`;
 }
 
-function useInMemoryStore(): boolean {
+function useTestFileStore(): boolean {
   return process.env.NODE_ENV === "test" || process.platform !== "darwin";
+}
+
+function getTestSecretsPath(): string {
+  return path.join(getDataDir(), ".test-secrets.json");
+}
+
+function readTestSecretsUnlocked(filePath: string): Record<string, string> {
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string") {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 function encodeValue(value: string): string {
@@ -37,7 +68,20 @@ function decodeValue(raw: string): string {
 }
 
 /**
- * Stores a secret in macOS Login Keychain (or isolated in-memory store in tests).
+ * Invalidates cached keychain reads in this process.
+ * When `account` is omitted, clears all cached entries.
+ */
+export function invalidateSecretCache(account?: string): void {
+  if (typeof account === "string" && account.trim()) {
+    const cleanAccount = validateAccount(account);
+    keychainCache.delete(cacheKey(cleanAccount));
+    return;
+  }
+  keychainCache.clear();
+}
+
+/**
+ * Stores a secret in macOS Login Keychain (or an isolated locked file store in tests).
  * Passing `-i` with stdin prevents the secret from appearing in process arguments.
  */
 export function setSecret(account: string, value: string): void {
@@ -48,8 +92,15 @@ export function setSecret(account: string, value: string): void {
   }
 
   const key = cacheKey(cleanAccount);
-  if (useInMemoryStore()) {
-    testSecrets.set(key, value);
+  if (useTestFileStore()) {
+    ensureDataDir();
+    const secretFile = getTestSecretsPath();
+    withFileLockSync(secretFile, () => {
+      const secrets = readTestSecretsUnlocked(secretFile);
+      secrets[cleanAccount] = value;
+      atomicWriteJsonSync(secretFile, secrets, 0o600);
+    });
+    keychainCache.set(key, { value, cachedAt: Date.now() });
     return;
   }
 
@@ -60,23 +111,27 @@ export function setSecret(account: string, value: string): void {
     stdio: ["pipe", "pipe", "pipe"],
     timeout: 5000,
   });
-  keychainCache.set(key, value);
+  keychainCache.set(key, { value, cachedAt: Date.now() });
 }
 
 /**
- * Reads a secret from macOS Login Keychain with in-memory caching to avoid
- * spawning `/usr/bin/security` on every polling cycle.
+ * Reads a secret from macOS Login Keychain with a short TTL cache to balance
+ * performance and cross-process consistency.
  */
 export function getSecret(account: string): string {
   const cleanAccount = validateAccount(account);
   const key = cacheKey(cleanAccount);
 
-  if (useInMemoryStore()) {
-    return testSecrets.get(key) || "";
+  if (useTestFileStore()) {
+    const secretFile = getTestSecretsPath();
+    if (!fs.existsSync(secretFile)) return "";
+    const secrets = readTestSecretsUnlocked(secretFile);
+    return secrets[cleanAccount] || "";
   }
 
-  if (keychainCache.has(key)) {
-    return keychainCache.get(key) || "";
+  const cached = keychainCache.get(key);
+  if (cached && Date.now() - cached.cachedAt < KEYCHAIN_CACHE_TTL_MS) {
+    return cached.value || "";
   }
 
   try {
@@ -90,12 +145,12 @@ export function getSecret(account: string): string {
       }
     );
     const decoded = decodeValue(raw);
-    keychainCache.set(key, decoded);
+    keychainCache.set(key, { value: decoded, cachedAt: Date.now() });
     return decoded;
   } catch (err) {
     const status = (err as { status?: number })?.status;
     if (status === 44) {
-      keychainCache.set(key, null);
+      keychainCache.set(key, { value: null, cachedAt: Date.now() });
     }
     return "";
   }
@@ -108,8 +163,16 @@ export function deleteSecret(account: string): void {
   const cleanAccount = validateAccount(account);
   const key = cacheKey(cleanAccount);
 
-  if (useInMemoryStore()) {
-    testSecrets.delete(key);
+  if (useTestFileStore()) {
+    const secretFile = getTestSecretsPath();
+    if (fs.existsSync(secretFile)) {
+      withFileLockSync(secretFile, () => {
+        const secrets = readTestSecretsUnlocked(secretFile);
+        delete secrets[cleanAccount];
+        atomicWriteJsonSync(secretFile, secrets, 0o600);
+      });
+    }
+    keychainCache.set(key, { value: null, cachedAt: Date.now() });
     return;
   }
 
@@ -128,13 +191,22 @@ export function deleteSecret(account: string): void {
       // Ignore missing-item (44); other errors shouldn't break cleanup flows
     }
   }
-  keychainCache.set(key, null);
+  keychainCache.set(key, { value: null, cachedAt: Date.now() });
 }
 
 /**
- * Clears in-memory test/cache secret state (used by unit/E2E tests).
+ * Clears in-memory cache and removes isolated test secrets file.
  */
 export function clearSecretCacheForTests(): void {
-  testSecrets.clear();
   keychainCache.clear();
+  if (useTestFileStore()) {
+    try {
+      const secretFile = getTestSecretsPath();
+      if (fs.existsSync(secretFile)) {
+        fs.unlinkSync(secretFile);
+      }
+    } catch {
+      // ignore cleanup errors in tests
+    }
+  }
 }

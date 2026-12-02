@@ -16,12 +16,14 @@
     "setup": "bash scripts/setup.sh",
     "update": "bash scripts/update.sh",
     "install:skill": "bash scripts/install-antigravity-skill.sh",
+    "install:plugin": "tsx src/plugin-installer.ts",
     "setup:ngrok": "bash scripts/setup-ngrok.sh",
     "tunnel": "bash scripts/start-tunnel.sh",
     "service:install": "bash scripts/install-launchagents.sh",
     "service:restart": "bash scripts/install-launchagents.sh --auto-stop",
     "service:uninstall": "bash scripts/uninstall-launchagents.sh",
-    "test": "NODE_ENV=test tsx --test tests/e2e.test.ts"
+    "pretest": "npm run build:ts",
+    "test": "NODE_ENV=test tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
