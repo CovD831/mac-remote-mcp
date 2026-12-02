@@ -70,7 +70,7 @@ Mac Remote MCP 一键自动化配置与部署脚本
   --domain <DOMAIN>     直接传入 ngrok 固定域名（免交互）
   --mode <strict|auto|turbo>  设置初始审批模式
   --no-service          仅完成编译与配置，不安装开机后台常驻服务
-  --no-open             完成后不自动打开浏览器控制台
+  --no-open             完成后不自动打开 Mac Remote MCP.app
   --force               强制重新安装依赖并重新编译
   -h, --help            显示此帮助信息
 HELP
@@ -185,7 +185,7 @@ elif [[ -n "$EXISTING_DOMAIN" ]] && has_ngrok_authtoken; then
   ok "已检测到现有固定域名配置: https://${EXISTING_DOMAIN}/mcp（免重复配置）"
 elif command -v ngrok >/dev/null 2>&1; then
   if [[ -t 0 ]]; then
-    warn "尚未配置 ngrok 固定域名。你也可以直接回车跳过，稍后在本地网页控制台里一键配置。"
+    warn "尚未配置 ngrok 固定域名。你也可以直接回车跳过，稍后在 Mac Remote MCP.app 内一键配置。"
     echo "  1) 获取 Authtoken: https://dashboard.ngrok.com/get-started/your-authtoken"
     echo "  2) 领取免费域名:   https://dashboard.ngrok.com/domains -> Create Domain"
     echo ""
@@ -194,10 +194,10 @@ elif command -v ngrok >/dev/null 2>&1; then
     if [[ "$DO_NGROK" =~ ^[Yy]$ ]]; then
       bash "${PROJECT_DIR}/scripts/setup-ngrok.sh"
     else
-      warn "已跳过 ngrok 配置（可随时在本地控制台 http://127.0.0.1:${ADMIN_PORT} 中配置）"
+      warn "已跳过 ngrok 配置（可随时在 Mac Remote MCP.app「连接」页配置）"
     fi
   else
-    warn "非交互模式下跳过 ngrok 提示（可传 --token 与 --domain 或在本地控制台配置）"
+    warn "非交互模式下跳过 ngrok 提示（可传 --token 与 --domain 或在 Mac Remote MCP.app 配置）"
   fi
 fi
 
@@ -240,7 +240,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 
 if [[ "$READY" == "true" ]]; then
-  ok "本地控制面板已在线: http://127.0.0.1:${ADMIN_PORT}"
+  ok "本地管理 API 已在线: http://127.0.0.1:${ADMIN_PORT}"
 else
   warn "本地服务尚未响应，请检查日志: ${DATA_DIR}/server.log"
 fi
@@ -275,7 +275,7 @@ echo ""
 printf "${C_BOLD}═══════════════════════════════════════════════════════════${C_RESET}\n"
 printf "${C_GREEN}${C_BOLD}  部署完成！直接按以下信息接入 Gemini：${C_RESET}\n"
 printf "${C_BOLD}═══════════════════════════════════════════════════════════${C_RESET}\n"
-echo "  本地控制台:      http://127.0.0.1:${ADMIN_PORT}"
+echo "  本地管理 API:    http://127.0.0.1:${ADMIN_PORT}"
 if [[ -n "$FINAL_DOMAIN" ]]; then
   MCP_URL="https://${FINAL_DOMAIN}/mcp"
   echo "  Gemini MCP URL:  ${MCP_URL}"
@@ -284,7 +284,7 @@ if [[ -n "$FINAL_DOMAIN" ]]; then
     ok "已自动复制 Gemini MCP URL 到剪贴板！"
   fi
 else
-  echo "  Gemini MCP URL:  尚未配置固定域名（可在本地控制台一键配置 ngrok）"
+  echo "  Gemini MCP URL:  尚未配置固定域名（可在 Mac Remote MCP.app「连接」页一键配置 ngrok）"
 fi
 if [[ -n "$PASSPHRASE" ]]; then
   echo "  授权页口令:      ${PASSPHRASE}"
